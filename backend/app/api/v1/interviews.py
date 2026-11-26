@@ -78,6 +78,7 @@ from app.services.audio_extract import extract_audio_wav
 from app.services.facial_analysis import analyze_facial_affect
 from app.services.identity_check import check_identity_match
 from app.services.qa_verification import analyze_qa
+from app.services.interview_scorer import score_interview
 from app.services.transcript_merge import merge_transcripts
 from app.services.transcription import transcribe_short_clip, transcribe_with_segments
 from app.services.video_extract import extract_frames
@@ -1105,6 +1106,19 @@ def _process_recordings_and_save(session_id: uuid.UUID):
                 logger.warning("Q&A analysis failed for session %s: %s", session.id, exc)
                 session.qa_analysis = {"error": str(exc)}
 
+            # Automatic post-interview scoring from the full transcript — the headline Interview
+            # Score on the consolidated scorecard, computed on every interview rather than only
+            # when questions were evaluated live. Best-effort: never breaks completion, and returns
+            # an honest "insufficient_data" result on a thin transcript or any AI failure.
+            try:
+                job = db.get(Job, session.job_id) if session.job_id else None
+                job_context = (job.title if job else None) or session.job_title or "this role"
+                session.interview_ai_evaluation = score_interview(
+                    session.merged_transcript or session.transcript, job_context
+                )
+            except Exception as exc:  # noqa: BLE001 - advisory signal, must not fail the task
+                logger.warning("Interview scoring failed for session %s: %s", session.id, exc)
+
         # Voice-tone and facial-affect analysis do NOT depend on the transcript text — voice
         # tone reads only the extracted audio WAV, and facial affect reads video frames
         # straight from the recording. They used to run inside the transcript-done branch
@@ -1227,9 +1241,40 @@ def _live_timeline_offset_ms(sid: str, captured_at: float | None = None) -> int:
     return max(0, int(((captured_at if captured_at is not None else time.monotonic()) - epoch) * 1000))
 
 
+# TYH-015: duplicate-line suppression. Both mics capture the same room, so one participant's
+# voice bleeds through the other's speakers and gets transcribed a second time under the wrong
+# speaker — the "transcription is duplicated" / "both columns say everything" symptom. Echo
+# cancellation reduces it but never fully removes it, and the chunk pipeline additionally re-emits
+# a word or two across its overlapping clip boundaries. We drop a line that closely repeats one
+# already buffered within a few seconds of it (whether from the same speaker or the other one).
+_DEDUP_WINDOW_MS = 5000
+_DEDUP_MIN_WORDS = 3
+_DEDUP_SIMILARITY = 0.82
+
+
+def _dedup_words(text: str) -> list[str]:
+    """Lowercase word list with punctuation stripped — the comparison form for near-duplicate
+    detection (so "...downtime." and "downtime" match, and casing never matters)."""
+    return re.sub(r"[^\w\s]", " ", text.lower()).split()
+
+
+def _is_duplicate_line(new_words: list[str], prior_words: list[str]) -> bool:
+    """True when two utterances are near-identical. Word-set Jaccard, so it catches an echoed
+    sentence regardless of a stray mis-heard word — but only for utterances of at least a few
+    words, so short genuine repeats ("yes", "thank you", "okay") are never swallowed."""
+    if len(new_words) < _DEDUP_MIN_WORDS or len(prior_words) < _DEDUP_MIN_WORDS:
+        return False
+    a, b = set(new_words), set(prior_words)
+    union = a | b
+    if not union:
+        return False
+    return len(a & b) / len(union) >= _DEDUP_SIMILARITY
+
+
 def _append_live_transcript_item(
-    sid: str, speaker: str, text: str, offset_ms: int, sort_key: float | None = None
-) -> dict:
+    sid: str, speaker: str, text: str, offset_ms: int, sort_key: float | None = None,
+    dedup: bool = True,
+) -> dict | None:
     """Shared by the manual-entry endpoint below and the chunked-transcription background
     task further down — one place owns the in-memory buffer's shape and trim policy.
 
@@ -1237,19 +1282,34 @@ def _append_live_transcript_item(
     come back: the two speakers are transcribed by concurrent background tasks whose
     round-trips differ by seconds, so appending in completion order visibly scrambles the
     conversation (a reply showing up above the question it answers).
+
+    Returns the appended item, or ``None`` when the line was dropped as a near-duplicate of a
+    recently-buffered one (``dedup=True``, the default; manual typed entries pass ``dedup=False``
+    so an intentionally repeated line is always kept).
     """
     if sid not in _live_transcripts:
         _live_transcripts[sid] = []
 
+    clean = text.strip()
+    items = _live_transcripts[sid]
+
+    if dedup and clean:
+        new_words = _dedup_words(clean)
+        # Only recent lines can be an echo/overlap of this one; scan the tail, newest first.
+        for existing in reversed(items[-15:]):
+            if abs(existing["offset_ms"] - offset_ms) > _DEDUP_WINDOW_MS:
+                continue
+            if _is_duplicate_line(new_words, _dedup_words(existing["text"])):
+                return None
+
     item = {
         "id": f"{uuid.uuid4().hex[:8]}",
         "speaker": speaker,
-        "text": text.strip(),
+        "text": clean,
         "offset_ms": offset_ms,
         "timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S"),
         "_sort_key": sort_key if sort_key is not None else float(offset_ms),
     }
-    items = _live_transcripts[sid]
     items.append(item)
     items.sort(key=lambda entry: entry["_sort_key"])
     if len(items) > 250:
@@ -1270,7 +1330,8 @@ def push_live_transcript(
     # caller's own offset, so a typed utterance slots into the conversation in the right
     # place instead of jumping to the top or bottom of the feed.
     item = _append_live_transcript_item(
-        sid, payload.speaker, payload.text, _live_timeline_offset_ms(sid, now), sort_key=now
+        sid, payload.speaker, payload.text, _live_timeline_offset_ms(sid, now), sort_key=now,
+        dedup=False,
     )
     return {"status": "ok", "item": item}
 

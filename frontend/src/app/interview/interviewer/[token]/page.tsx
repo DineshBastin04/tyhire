@@ -1463,6 +1463,74 @@ export default function InterviewerCapturePage() {
               </div>
             </div>
 
+            {/* AI Interview Evaluation (advisory, algorithm v1) — Knowledge and Articulation shown
+                separately (so a reviewer sees "strong knowledge, weak articulation" directly), plus
+                assessment confidence, mismatch flags, and the advisory lean. The score math is done
+                server-side in code; the model only supplied per-question evidence. A human decides. */}
+            {consolidatedReport?.interview_score_source === "auto" && (() => {
+              const k = consolidatedReport?.interview_knowledge as number | null | undefined;
+              const a = consolidatedReport?.interview_articulation as number | null | undefined;
+              const lean = (consolidatedReport?.interview_lean ?? consolidatedReport?.interview_recommendation) as string | undefined;
+              const confidence = consolidatedReport?.interview_confidence as string | undefined;
+              const confReasons = (consolidatedReport?.interview_confidence_reasons ?? []) as string[];
+              const flags = (consolidatedReport?.interview_flags ?? []) as { type?: string; evidence?: string }[];
+              const summary = consolidatedReport?.interview_summary as string | undefined;
+              const needsReview = typeof lean === "string" && lean.toLowerCase().includes("review");
+              const confColor =
+                confidence === "high" ? "text-emerald-600" : confidence === "medium" ? "text-amber-600" : "text-red-600";
+              return (
+                <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-zinc-700 uppercase">AI Interview Evaluation</h4>
+                    <span className="text-[10px] text-zinc-400">Advisory · a human decides</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-surface border border-zinc-200 rounded-lg p-2 text-center">
+                      <span className="text-[10px] font-bold text-zinc-500 uppercase">Knowledge (K)</span>
+                      <p className={`text-base font-extrabold mt-0.5 ${k != null ? "text-blue-600" : "text-zinc-400"}`}>
+                        {k != null ? `${Number(k).toFixed(0)}/100` : "—"}
+                      </p>
+                    </div>
+                    <div className="bg-surface border border-zinc-200 rounded-lg p-2 text-center">
+                      <span className="text-[10px] font-bold text-zinc-500 uppercase">Articulation (A)</span>
+                      <p className={`text-base font-extrabold mt-0.5 ${a != null ? "text-indigo-600" : "text-zinc-400"}`}>
+                        {a != null ? `${Number(a).toFixed(0)}/100` : "—"}
+                      </p>
+                    </div>
+                  </div>
+                  {lean && (
+                    <p className="text-xs">
+                      <span className="font-bold text-zinc-700">Advisory lean: </span>
+                      <span className={needsReview ? "font-semibold text-amber-700" : "text-zinc-900"}>{lean}</span>
+                    </p>
+                  )}
+                  {confidence && (
+                    <p className="text-xs">
+                      <span className="font-bold text-zinc-700">Assessment confidence: </span>
+                      <span className={`font-semibold capitalize ${confColor}`}>{confidence}</span>
+                      {confReasons.length > 0 && (
+                        <span className="text-zinc-500"> · {confReasons.join("; ")}</span>
+                      )}
+                    </p>
+                  )}
+                  {flags.length > 0 && (
+                    <div className="text-xs space-y-1">
+                      <span className="font-bold text-amber-700">Flags (override the score-based lean)</span>
+                      <ul className="list-disc ml-4 text-zinc-800">
+                        {flags.map((f, i) => (
+                          <li key={i}>
+                            <span className="font-semibold capitalize">{(f.type ?? "").replace(/_/g, " ")}</span>
+                            {f.evidence ? ` — ${f.evidence}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {summary && <p className="text-xs text-zinc-800 whitespace-pre-wrap">{summary}</p>}
+                </div>
+              );
+            })()}
+
             {/* Question Accuracy Scorecard */}
             {ratedQuestions.length > 0 && (
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-4 space-y-2.5">

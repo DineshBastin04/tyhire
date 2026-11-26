@@ -113,7 +113,14 @@ async def transcribe(
             return
         # Reuse the shared timeline + in-memory buffer so the poll endpoint / reconnects still work.
         offset_ms = interviews_api._live_timeline_offset_ms(sid)
-        interviews_api._append_live_transcript_item(sid, role, text, offset_ms)
+        item = interviews_api._append_live_transcript_item(sid, role, text, offset_ms)
+        if item is None:
+            # TYH-015: a near-duplicate of a line already buffered within the last few seconds —
+            # this speaker's mic picked up the OTHER participant's voice (echo). Don't add it to
+            # the column or fire a follow-up on words they didn't say. Still send an empty final so
+            # the interim "typing" bubble this echo produced clears instead of lingering.
+            await push_to_interviewer({"type": "final", "speaker": role, "text": ""})
+            return
         await push_to_interviewer({"type": "final", "speaker": role, "text": text})
         if role == "candidate":
             # Instant follow-up: the interviewer client re-runs answer evaluation now instead of

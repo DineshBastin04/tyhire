@@ -396,6 +396,117 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-24 — Interview scoring algorithm v1: auditable, two-pass, false pos/neg detection
+- **What:** Replaced the holistic single-call Interview Score (below, 2026-11-23) with a
+  **reproducible, code-computed algorithm**. The model no longer produces the overall number — it
+  only extracts per-question *evidence*; all arithmetic (aggregation, mismatch flags, confidence,
+  routing) is done in `interview_scorer.py`, so the score is auditable and leakage-free.
+- **Why:** The holistic score let the model emit the overall number (leakage) and couldn't surface
+  the two failure modes the user called out: **false negatives** ("knows it, explains it badly") and
+  **false positives** ("fluent but hollow"). Transcription also loses words, so an ASR-garbled
+  answer shouldn't be penalised, and follow-ups must be used to catch hollow knowledge.
+- **How it works (v1):**
+  - **Two passes** (user choice): pass 1 scores **Knowledge (K)** with an articulation-blind rubric
+    and fixes the question list (topic, is_followup, evidence tier none/generic/specific,
+    asr_suspect); pass 2 scores **Articulation (A)** for exactly those q_ids, ignoring correctness.
+    Two OpenAI calls, far less K↔A leakage.
+  - **Gate:** < `min_questions` (3) scored, or < `min_candidate_words` (150, counted in code from
+    `[Candidate]` lines), or model `enough_signal=false` → "Not scored" (overall None).
+  - **Aggregate:** `w = 1 × (0.5 if asr_suspect else 1)`; `K`,`A` weighted means;
+    `A_adj = A if A≥K else max(A, K−15)`; `overall = (1−wA)·K + wA·A_adj`. `wA` is one fixed value
+    for all roles (user choice), default **0.10** — weak articulation can cost at most wA×15 pts.
+  - **Flags:** possible_false_negative (K−A≥20 and ≥2 answers K≥60 & A≤50); possible_false_positive
+    (A−K≥20 and ≥50% generic/empty evidence); **follow-up collapse** (K drops ≥25 initial→follow-up
+    on the same topic — strongest hollow signal). Each flag carries evidence text.
+  - **Confidence (points, not model self-report):** ≥5 scored (+2) / 3–4 (+1); ≥2 follow-ups (+1);
+    knowledge stdev <20 (+1); ASR-suspect <10% (+1); no flags (+1) → High ≥5 / Medium 3–4 / Low ≤2,
+    with reasons.
+  - **Routing (advisory):** any flag OR low confidence → "Needs human review / follow-up probe";
+    else ≥70 Advance / ≥50 Borderline / else Below bar. **A flag always overrides the score lean.**
+    Nothing auto-rejects.
+  - Recruiter output: overall, **K and A shown separately**, confidence + reasons, flags + evidence,
+    lean — in the scorecard modal and the PDF.
+- **Tunable:** every threshold is in `config.py` as `interview_score_*` (gate, wA, 15-pt cap, ASR
+  0.5, 20/25/0.5 flag thresholds, 70/50 routing) — starting values, to be tuned on interviews where
+  a human disagreed with the AI.
+- **Deferred (noted, not built):** per-question **difficulty weighting** — weight defaults to 1
+  (neutral) because difficulty isn't persisted per question yet (the ASR 0.5 multiplier still
+  applies); and the **experience_mismatch** confidence drop (needs resume skill-years ↔ topic
+  mapping). Both can plug into the existing math without reshaping it.
+- **Files:** `backend/app/services/interview_scorer.py` (full v1 rewrite, two passes),
+  `backend/app/core/config.py` (`interview_score_*` settings), `consolidated_report.py` (K/A,
+  confidence, flags, lean in dict + PDF), `frontend/.../interviewer/[token]/page.tsx` (modal panel:
+  K/A tiles, confidence, flags, lean). Reuses the `interview_ai_evaluation` JSONB column (JSON shape
+  changed; no migration needed).
+- **Verification:** backend `py_compile` clean; frontend `tsc` clean; eslint clean on the new block
+  (2 pre-existing timer errors untouched). **Pending** (Docker down at build time): restart backend,
+  end-to-end `score_interview` run on a sample transcript, user manual test. Now 2 OpenAI calls per
+  completed interview.
+
+### 2026-11-23 — Feature: automatic post-interview AI Interview Score (dynamic scorecard)
+- **What:** The Consolidated Evaluation Scorecard now gets a **real, automatically-computed
+  Interview Score on every interview**, not just when the interviewer clicked "evaluate" on
+  questions live. When an interview finishes, a new AI pass reads the full merged transcript and
+  returns an overall 0–100 score + a breakdown (technical accuracy / depth / communication /
+  relevance), per-question scores, strengths, concerns, a 2–3 sentence summary, and an **advisory**
+  hiring lean. This is now the headline score; live per-question evaluations are shown as detail.
+- **Why:** The scorecard looked "static"/blank because its only real number came from live clicks,
+  which often don't happen — so most interviews showed "No answers evaluated". The frontend already
+  rendered values dynamically; the gap was the backend never producing a score automatically.
+- **How it works:** New `services/interview_scorer.py::score_interview(transcript, job_context)` —
+  deterministic `call_tool` (temp 0) over a forced tool schema. Honest fallbacks: transcript under
+  120 chars, model `enough_signal=false`, or any AI failure → `overall_score=None` +
+  `recommendation="insufficient_data"` (scorecard shows "Not scored", never a fake number). Stored
+  on a new nullable JSONB column `interview_sessions.interview_ai_evaluation`. Advisory only — never
+  auto-rejects (project design rule). Runs in `_process_recordings_and_save` right after
+  `analyze_qa`, best-effort (never breaks interview completion).
+- **Scorecard wiring:** `consolidated_report.build_consolidated_report` prefers the auto score for
+  `interview_qa_score` (`interview_score_source="auto"`), falls back to the live-eval average
+  (`"live"`), else `"none"`; exposes `interview_score_breakdown`, `interview_summary`,
+  `interview_recommendation`, `interview_strengths`, `interview_concerns`, `interview_auto_questions`.
+  PDF gained an "AI Interview Evaluation (advisory)" block. The interviewer scorecard modal gained a
+  matching breakdown/summary/strengths/concerns panel (only when source is "auto").
+- **Files:** `backend/app/services/interview_scorer.py` (new), `backend/app/models/interview.py`
+  (`interview_ai_evaluation` column), `backend/app/main.py` (idempotent `ADD COLUMN IF NOT EXISTS`),
+  `backend/app/api/v1/interviews.py` (import + wire into post-processing), `consolidated_report.py`
+  (headline source + breakdown + PDF), `frontend/.../interviewer/[token]/page.tsx` (advisory panel).
+- **Verification:** backend syntax OK (host `py_compile`); frontend `tsc --noEmit` clean; eslint on
+  the edited page clean for the new block (2 pre-existing timer errors untouched). **Pending** (Docker
+  was down at build time): run the startup ALTER (restart backend), `score_interview` function test on
+  a sample transcript, and a user manual end-to-end test. One extra OpenAI call per completed interview
+  (alongside the existing analyze_qa / voice / facial calls).
+
+### 2026-11-19 — TYH-015: Live Transcript — duplicated lines (echo cross-talk) suppressed
+- **What:** Added central near-duplicate suppression to the live-transcript buffer so a line that
+  closely repeats one already buffered within the last ~5s is dropped — whether it came from the
+  same speaker (chunk-boundary overlap / model re-emit) or the other speaker (one participant's
+  voice bleeding through the other's speakers and being transcribed a second time under the wrong
+  column, the main "both columns say everything" / "duplicated" symptom). The latency half of
+  TYH-015 ("current speech not detected properly") was already resolved by the 2026-11-18 instant
+  streaming transcription.
+- **Why:** Browser echo cancellation reduces but never eliminates cross-mic bleed; nothing
+  de-duplicated the merged feed, so QA (Subash/Sriram, 2026-11-16) saw the same utterance in both
+  speaker columns. Fixing it in `_append_live_transcript_item` covers **all** producers at once —
+  the realtime relay, the chunk fallback, both go through it.
+- **How it works:** `_is_duplicate_line` uses word-set Jaccard (≥0.82) over punctuation-stripped,
+  lowercased words, but only for utterances of ≥3 words (short genuine repeats like "yes"/"thank
+  you" are never swallowed) and only against lines within ±5000ms on the shared timeline
+  (a legitimately-repeated phrase minutes later is kept). `_append_live_transcript_item` now
+  returns `dict | None` (None = dropped); manual typed entries pass `dedup=False` so intentional
+  repeats always post. The realtime relay, on a dropped line, skips the column push + follow-up
+  trigger and sends an empty `final` so the echo's interim "typing" bubble clears instead of
+  lingering.
+- **Files:** `backend/app/api/v1/interviews.py` (`_dedup_words`, `_is_duplicate_line`,
+  `_append_live_transcript_item` dedup + `dict|None` return, manual push `dedup=False`),
+  `backend/app/api/v1/live_transcribe.py` (handle `None` from append).
+- **Verification:** `py_compile` clean on both files; backend reloaded, `/health` 200, frontend
+  200. Protocol re-probed against `gpt-live-transcribe` (multi-turn): deltas are incremental,
+  `item_id` constant, no `.completed` ever — confirms the silence finaliser is the only committer
+  and the dup source is cross-mic, not the model. Six-case unit check passed: echo across speakers
+  dropped; distinct line kept; <3-word repeats kept; >5s-apart identical lines kept; same-speaker
+  verbatim repeat dropped; `dedup=False` manual entry kept. Backend-only change — no frontend
+  rebuild needed (reuses the existing empty-`final` interim-clear path). Pending user manual test.
+
 ### 2026-11-19 — Fix: Consolidated Scorecard showed template/placeholder values, not real scores
 - **What:** The scorecard modal now shows **real** values, adds a genuine **Interview Score**, and
   always loads live data when opened.

@@ -96,6 +96,13 @@ class InterviewSession(Base):
     # Per-question GPT evaluations, accuracy scores, and interviewer "then & there" ratings
     qa_evaluations = Column(JSON, nullable=False, default=list)
 
+    # Automatic post-interview AI evaluation computed from the full transcript when the interview
+    # finishes: overall_score, breakdown{technical_accuracy,depth,communication,relevance},
+    # per_question[], strengths[], concerns[], summary, recommendation (advisory). This is the
+    # headline Interview Score on the Consolidated Scorecard; live qa_evaluations are shown as
+    # detail. None until the post-processing task has run. See services/interview_scorer.py.
+    interview_ai_evaluation = Column(JSON, nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)

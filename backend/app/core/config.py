@@ -26,6 +26,32 @@ class Settings(BaseSettings):
     comparison_max_candidates: int = 10
     comparison_ai_timeout_seconds: float = 60.0
 
+    # --- Interview scoring algorithm v1 (services/interview_scorer.py) ----------------------
+    # The model extracts per-question evidence (knowledge, articulation, evidence tier, ASR
+    # suspicion); ALL the arithmetic below happens in code so the overall score is reproducible
+    # and auditable and the model never produces it (no leakage). EVERY threshold here is a
+    # STARTING value, not a validated one — tune them on interviews where a human's final call
+    # disagreed with the AI (see PROJECT_NOTES). Nothing here auto-rejects; it produces an
+    # advisory lean + flags for a human.
+    interview_score_min_questions: int = 3        # gate: fewer scored answers than this -> Not scored
+    interview_score_min_candidate_words: int = 150  # gate: less candidate speech than this -> Not scored
+    interview_score_wa: float = 0.10              # articulation weight in the overall (one value, all roles)
+    interview_score_articulation_cap: int = 15    # most points weak articulation can pull the score down
+    interview_score_asr_suspect_weight: float = 0.5  # weight multiplier for ASR-garbled answers
+    # false-negative ("knows it, explains it badly")
+    interview_score_fn_gap: int = 20
+    interview_score_fn_knowledge_min: int = 60
+    interview_score_fn_articulation_max: int = 50
+    interview_score_fn_min_count: int = 2
+    # false-positive ("fluent but hollow")
+    interview_score_fp_gap: int = 20
+    interview_score_fp_generic_share: float = 0.5
+    # follow-up collapse (strongest false-positive signal): knowledge drop from initial to follow-up
+    interview_score_followup_collapse_drop: int = 25
+    # routing thresholds for the advisory lean
+    interview_score_advance_at: int = 70
+    interview_score_borderline_at: int = 50
+
     # Signs the HR session cookie — rotating this logs everyone out. Required, with no
     # fallback: a guessable default here would let anyone forge a valid HR session cookie.
     session_secret: str

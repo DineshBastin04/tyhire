@@ -58,6 +58,7 @@ def on_startup():
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS qa_evaluations JSONB DEFAULT '[]'::jsonb;"))
             conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS job_title VARCHAR;"))
+            conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS interview_ai_evaluation JSONB;"))
             conn.execute(text("ALTER TABLE identity_checks ADD COLUMN IF NOT EXISTS voice_enrollment_path VARCHAR;"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'voice_mismatch'"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'ai_extension_detected'"))
