@@ -32,6 +32,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.v1 import interviews as interviews_api
 from app.api.v1.signaling import _authorize, _safe_send
@@ -122,6 +123,12 @@ async def transcribe(
             await push_to_interviewer({"type": "final", "speaker": role, "text": ""})
             return
         await push_to_interviewer({"type": "final", "speaker": role, "text": text})
+        # Durable crash backup: flush the (throttled) live buffer to the DB off the event loop, so a
+        # dropped interview still has a transcript to score. See interviews._persist_live_snapshot.
+        try:
+            await run_in_threadpool(interviews_api._persist_live_snapshot, sid)
+        except Exception:  # noqa: BLE001 - backup must never disrupt the live relay
+            pass
         if role == "candidate":
             # Instant follow-up: the interviewer client re-runs answer evaluation now instead of
             # waiting for the poll debounce.

@@ -995,7 +995,15 @@ function InterviewRecorder({
           height: { ideal: 480, max: 720 },
           frameRate: { ideal: 15, max: 24 }
         },
-        audio: true
+        // Processed audio, matching the live-transcript capture: autoGainControl in particular
+        // boosts a soft-spoken / far-from-mic candidate to a usable level, so the saved recording
+        // isn't near-silent and the post-interview transcription (and AI score) has real speech to
+        // work with instead of silence that Whisper hallucinates over.
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        }
       })
       .then((s) => {
         stream = s;

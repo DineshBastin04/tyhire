@@ -77,6 +77,40 @@ def _looks_hallucinated(text: str) -> bool:
     return normalized in _HALLUCINATED_ON_SILENCE
 
 
+def _segment_is_noise(text: str) -> bool:
+    """A single transcript segment that carries no real speech. whisper-1 on the full recording
+    (unlike the live chunk path) has no volume gate, so near-silent/open-mic audio comes back as
+    bare punctuation ("." / ". .") or a canned hallucination ("Goodbye.", "Thank you.") — both of
+    which, repeated across a quiet interview, swamp the real answers and make the scorer (correctly)
+    judge the transcript as empty. Drop them here before they reach merge/scoring."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    # No letter or digit anywhere → pure punctuation / dots (the silence artifact).
+    if not re.search(r"[A-Za-z0-9]", t):
+        return True
+    return _looks_hallucinated(t)
+
+
+def _clean_segments(segments: list[dict]) -> list[dict]:
+    """Strip noise segments and collapse hallucination loops (the same short phrase repeated over
+    and over, e.g. "Nadia. Nadia. Nadia." — a known whisper failure mode on quiet audio) so only
+    real speech reaches the two-track merge and the scorer."""
+    cleaned: list[dict] = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if _segment_is_noise(text):
+            continue
+        norm = _normalize_for_comparison(text)
+        if cleaned:
+            prev_norm = _normalize_for_comparison(cleaned[-1].get("text", ""))
+            # A short segment identical to the one before it is a repeat-loop artifact, not speech.
+            if norm and norm == prev_norm and len(norm.split()) <= 4:
+                continue
+        cleaned.append({**seg, "text": text})
+    return cleaned
+
+
 def _mean_volume_dbfs(path: str) -> float | None:
     """Mean volume of the clip via ffmpeg's volumedetect filter, or None if it can't be
     determined (unparseable/oddly-muxed clip) — in which case the caller should transcribe
@@ -192,7 +226,13 @@ def _transcribe_chunk(path: str, offset_seconds: float) -> tuple[str, list[dict]
         {"start": seg.start + offset_seconds, "end": seg.end + offset_seconds, "text": seg.text.strip()}
         for seg in (result.segments or [])
     ]
-    return result.text, segments
+    # Strip silence-dots and hallucination loops before anything downstream (two-track merge, Q&A
+    # analysis, scoring) sees them — the full-recording path has no volume/hallucination gate of its
+    # own, unlike transcribe_short_clip. Rebuild the text from the surviving segments so the plain
+    # `transcript` field matches the cleaned segments.
+    segments = _clean_segments(segments)
+    text = " ".join(seg["text"] for seg in segments).strip()
+    return text, segments
 
 
 def _split_into_chunks(absolute_path: str, total_bytes: int) -> list[tuple[str, float]]:

@@ -121,6 +121,19 @@ export function deleteJson<T>(path: string, body: unknown): Promise<T> {
   });
 }
 
+/**
+ * Finalize + score an interview from the interviewer's side — the fallback for when the
+ * candidate's laptop dies mid-interview and their browser never POSTs /complete. Idempotent on the
+ * server (a no-op if the candidate already completed it), so it's safe to fire on every End Call.
+ */
+export function interviewerCompleteInterview<T>(sessionId: string, interviewerToken: string): Promise<T> {
+  return postJson<T>(
+    `/interviews/${sessionId}/interviewer-complete`,
+    {},
+    { "X-Interviewer-Token": interviewerToken },
+  );
+}
+
 export const MEDIA_BASE_URL = BASE_URL.replace(/\/api\/v1\/?$/, "");
 
 export { BASE_URL };

@@ -63,6 +63,10 @@ class RealtimeTranscriber:
                 max_size=None,
             )
             transcription: dict = {"model": self._model}
+            # Pin the language so accented English isn't auto-detected as another language and
+            # transcribed into that script (the recording path pins "en" for the same reason).
+            if settings.openai_realtime_language:
+                transcription["language"] = settings.openai_realtime_language
             if self._prompt:
                 transcription["prompt"] = self._prompt
             await self._ws.send(

@@ -103,6 +103,20 @@ class InterviewSession(Base):
     # detail. None until the post-processing task has run. See services/interview_scorer.py.
     interview_ai_evaluation = Column(JSON, nullable=True)
 
+    # Crash resilience (candidate laptop dies mid-interview): the live in-memory transcript
+    # (_live_transcripts) is flushed here incrementally so a dropped interview still has
+    # something to score from even if the partial recording is unusable or the backend
+    # restarts. Holds the most-recent buffered utterances; the partial recording remains the
+    # full-length primary source. See api/v1/interviews.py (_persist_live_snapshot).
+    live_transcript_snapshot = Column(JSON, nullable=True)
+    # Stamped whenever the candidate uploads a recording/transcript chunk — the abandonment
+    # watchdog's idle clock (main.py). None until the first candidate activity.
+    last_candidate_activity_at = Column(DateTime(timezone=True), nullable=True)
+    # How the session was finalized: "candidate_complete" (normal /complete),
+    # "interviewer_ended" (interviewer ended the call), or "auto_timeout" (watchdog swept an
+    # abandoned session). Audit trail for why scoring ran without a candidate /complete.
+    finalized_reason = Column(String, nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)

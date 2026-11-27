@@ -78,7 +78,7 @@ from app.services.audio_extract import extract_audio_wav
 from app.services.facial_analysis import analyze_facial_affect
 from app.services.identity_check import check_identity_match
 from app.services.qa_verification import analyze_qa
-from app.services.interview_scorer import score_interview
+from app.services.interview_scorer import score_interview, _candidate_word_count
 from app.services.transcript_merge import merge_transcripts
 from app.services.transcription import transcribe_short_clip, transcribe_with_segments
 from app.services.video_extract import extract_frames
@@ -699,6 +699,9 @@ async def upload_recording_chunk(
 ):
     if session.started_recording_at is None:
         session.started_recording_at = datetime.now(timezone.utc)
+    # Heartbeat for the abandonment watchdog (main.py): the candidate is still uploading audio,
+    # so the session is not abandoned. Independent of transcription, which may be failing.
+    session.last_candidate_activity_at = datetime.now(timezone.utc)
     content = await chunk.read()
     relative_path, is_new_segment = storage.append_recording_chunk(
         f"interviews/{session.id}", session.recording_file_path, content
@@ -946,13 +949,106 @@ def _process_live_transcript_chunk(
         with storage.decrypted_temp_copy(relative_path) as path:
             text = transcribe_short_clip(path, prompt=_recent_speaker_context(sid, speaker))
         if text:
-            _append_live_transcript_item(sid, speaker, text, offset_ms, sort_key=sort_key)
+            if _append_live_transcript_item(sid, speaker, text, offset_ms, sort_key=sort_key):
+                # Durable crash backup: flush the (throttled) buffer so a dropped interview still
+                # has a transcript to score even if the partial recording is unusable. See
+                # _persist_live_snapshot and _process_recordings_and_save's fallback.
+                _persist_live_snapshot(sid)
     except Exception:  # noqa: BLE001 - best-effort; a missed chunk just doesn't appear live,
         # same as a dropped browser SpeechRecognition result would have.
         logger.exception("Live transcript chunk transcription failed for session %s", sid)
     finally:
         with contextlib.suppress(OSError):
             os.remove(storage.absolute_path(relative_path))
+
+
+# Below this many characters there is no interview to analyse — matches interview_scorer's own
+# pre-check (_MIN_TRANSCRIPT_CHARS). Used to decide recording-vs-snapshot in post-processing.
+_MIN_SCORE_CHARS = 120
+
+# Per-session monotonic time of the last live-snapshot DB write, for throttling.
+_live_snapshot_last_persist: dict[str, float] = {}
+
+
+def _render_live_snapshot(items: list[dict]) -> str:
+    """Render the in-memory live-transcript buffer into the same ``[Candidate] …`` /
+    ``[Interviewer] …`` line format as ``transcript_merge.merge_transcripts``, so the scorer
+    (``interview_scorer._candidate_word_count``) and ``analyze_qa`` read it identically."""
+    lines: list[str] = []
+    for item in sorted(items or [], key=lambda e: e.get("_sort_key", e.get("offset_ms", 0)) or 0):
+        text = (item.get("text") or "").strip()
+        if not text:
+            continue
+        speaker = str(item.get("speaker") or "").capitalize() or "Candidate"
+        lines.append(f"[{speaker}] {text}")
+    return "\n".join(lines)
+
+
+def _persist_live_snapshot(sid: str, force: bool = False) -> None:
+    """Flush the in-memory live transcript to ``interview_sessions.live_transcript_snapshot`` as a
+    durable crash backup. Throttled per session (``live_snapshot_min_persist_interval_seconds``) so
+    it doesn't write on every transcribed word. Best-effort: never raises into the caller."""
+    items = _live_transcripts.get(sid)
+    if not items:
+        return
+    now = time.monotonic()
+    if not force and (now - _live_snapshot_last_persist.get(sid, 0.0)) < \
+            settings.live_snapshot_min_persist_interval_seconds:
+        return
+    _live_snapshot_last_persist[sid] = now
+    db = SessionLocal()
+    try:
+        session = db.get(InterviewSession, uuid.UUID(sid))
+        if session is None:
+            return
+        # Strip the internal sort key; keep the user-meaningful fields only.
+        session.live_transcript_snapshot = [
+            {k: v for k, v in item.items() if k != "_sort_key"} for item in items
+        ]
+        db.add(session)
+        db.commit()
+    except Exception:  # noqa: BLE001 - a failed backup must never disrupt the live transcript
+        logger.exception("Live transcript snapshot persist failed for session %s", sid)
+    finally:
+        db.close()
+
+
+def _finalize_session_core(session: InterviewSession, db: Session, reason: str) -> bool:
+    """Shared finalize path for all three triggers (candidate /complete, interviewer end, and the
+    abandonment watchdog): fuse integrity signals, aggregate sentiment, mark the session completed,
+    and record WHY it was finalized. Idempotent — a no-op returning ``False`` if the session is
+    already completed. Returns ``True`` when there is recording/transcript material to process, so
+    the caller then runs (or schedules) ``_process_recordings_and_save``.
+
+    Commits the session itself; the caller owns scheduling the (slow) post-processing."""
+    if session.status == SessionStatus.completed:
+        return False
+
+    events = db.query(SignalEvent).filter(SignalEvent.session_id == session.id).all()
+    flags = integrity.fuse_signals(events)
+    for flag in flags:
+        db.add(IntegrityFlag(session_id=session.id, **flag))
+    score, needs_review = integrity.compute_integrity_score(flags)
+    session.integrity_score = score
+    session.integrity_needs_review = needs_review
+
+    session.status = SessionStatus.completed
+    session.completed_at = datetime.now(timezone.utc)
+    session.finalized_reason = reason
+
+    samples = db.query(SentimentSample).filter(SentimentSample.session_id == session.id).all()
+    if samples:
+        session.sentiment_trend = sentiment_aggregate.aggregate_sentiment(samples)
+
+    # Process whenever there's a recording OR a live-transcript backup — the latter lets a crashed
+    # interview (candidate never uploaded a usable recording) still be scored from the live snapshot.
+    needs_processing = bool(session.recording_file_path) or bool(session.live_transcript_snapshot)
+    if needs_processing:
+        session.transcript_status = "pending"
+
+    db.add(session)
+    db.commit()
+    return needs_processing
 
 
 # --- Post-interview processing (background) ---------------------------------------------
@@ -1017,7 +1113,8 @@ def _process_recordings_and_save(session_id: uuid.UUID):
                 ))
 
         # Repair unfinalized/corrupted WebM chunks using ffmpeg prior to encryption
-        _repair_webm_container(session.recording_file_path)
+        if session.recording_file_path:
+            _repair_webm_container(session.recording_file_path)
         if session.interviewer_recording_file_path:
             _repair_webm_container(session.interviewer_recording_file_path)
 
@@ -1032,7 +1129,10 @@ def _process_recordings_and_save(session_id: uuid.UUID):
         db.commit()
 
         candidate_segments: list[dict] = []
-        try:
+        # When the candidate dropped before uploading any recording, there's nothing to transcribe
+        # here — leave transcript_status "pending" for the live-snapshot fallback below to resolve.
+        if session.recording_file_path:
+          try:
             with storage.decrypted_temp_copy(session.recording_file_path) as path:
                 candidate_wav_path = extract_audio_wav(path)
             text, segments = transcribe_with_segments(candidate_wav_path)
@@ -1072,7 +1172,7 @@ def _process_recordings_and_save(session_id: uuid.UUID):
                         session.integrity_needs_review = needs_review
                 except Exception as exc:
                     print(f"[post-processing] Voice verification failed: {exc}")
-        except Exception as exc:  # noqa: BLE001 - surfaced on the review page, not silently dropped
+          except Exception as exc:  # noqa: BLE001 - surfaced on the review page, not silently dropped
             logger.warning("Candidate transcription failed for session %s: %s", session.id, exc)
             session.transcript = f"Transcription failed: {exc}"
             session.transcript_status = "failed"
@@ -1091,9 +1191,9 @@ def _process_recordings_and_save(session_id: uuid.UUID):
                 session.interviewer_transcript = f"Transcription failed: {exc}"
                 session.interviewer_transcript_status = "failed"
 
-        # Q&A verification is the one post-processing step that genuinely needs the transcript
-        # TEXT, so it stays gated on a successful transcription.
-        if session.transcript_status == "done":
+        # Build the merged (speaker-labeled, chronological) transcript from the recording segments
+        # when the recording transcribed cleanly — this is the primary source for Q&A + scoring.
+        if session.transcript_status == "done" and session.recording_file_path:
             try:
                 session.merged_transcript = merge_transcripts(
                     candidate_segments,
@@ -1101,23 +1201,61 @@ def _process_recordings_and_save(session_id: uuid.UUID):
                     interviewer_segments,
                     session.interviewer_started_recording_at,
                 )
-                session.qa_analysis = analyze_qa(session.merged_transcript or session.transcript)
+            except Exception as exc:  # noqa: BLE001 - best-effort, not core status
+                logger.warning("Transcript merge failed for session %s: %s", session.id, exc)
+
+        # Choose the text to analyse/score by how much real CANDIDATE content each source has, not
+        # raw length. The re-transcribed recording can be thinner than the live stream when the
+        # recording audio is poor (near-silent / hallucinated) — and vice-versa — so we compare
+        # candidate word counts and take the richer. The live-transcript snapshot also covers a
+        # crashed interview where no usable recording exists. See _persist_live_snapshot.
+        analysis_text = ""
+        analysis_source = None
+        recording_text = ""
+        if session.transcript_status == "done":
+            recording_text = (session.merged_transcript or session.transcript or "").strip()
+        snapshot_text = _render_live_snapshot(session.live_transcript_snapshot or []).strip()
+
+        rec_words = _candidate_word_count(recording_text) if len(recording_text) >= _MIN_SCORE_CHARS else 0
+        snap_words = _candidate_word_count(snapshot_text) if len(snapshot_text) >= _MIN_SCORE_CHARS else 0
+
+        if rec_words > 0 and rec_words >= snap_words:
+            analysis_text, analysis_source = recording_text, "recording"
+        elif snap_words > 0:
+            analysis_text, analysis_source = snapshot_text, "live_fallback"
+            # The live stream beat the recording (or the recording was unusable) — surface it on the
+            # review page instead of the garbled/blank recording transcript.
+            session.transcript = snapshot_text
+            if not (session.merged_transcript or "").strip():
+                session.merged_transcript = snapshot_text
+            session.transcript_status = "done"
+
+        if analysis_text:
+            try:
+                session.qa_analysis = analyze_qa(analysis_text)
             except Exception as exc:  # noqa: BLE001 - best-effort, not core status
                 logger.warning("Q&A analysis failed for session %s: %s", session.id, exc)
                 session.qa_analysis = {"error": str(exc)}
 
-            # Automatic post-interview scoring from the full transcript — the headline Interview
-            # Score on the consolidated scorecard, computed on every interview rather than only
-            # when questions were evaluated live. Best-effort: never breaks completion, and returns
-            # an honest "insufficient_data" result on a thin transcript or any AI failure.
+            # Automatic post-interview scoring — the headline Interview Score on the consolidated
+            # scorecard. Best-effort: never breaks completion, returns "insufficient_data" on a thin
+            # transcript or any AI failure. transcript_source records which source produced it.
             try:
                 job = db.get(Job, session.job_id) if session.job_id else None
                 job_context = (job.title if job else None) or session.job_title or "this role"
-                session.interview_ai_evaluation = score_interview(
-                    session.merged_transcript or session.transcript, job_context
-                )
+                evaluation = score_interview(analysis_text, job_context)
+                if isinstance(evaluation, dict):
+                    evaluation["transcript_source"] = analysis_source
+                session.interview_ai_evaluation = evaluation
             except Exception as exc:  # noqa: BLE001 - advisory signal, must not fail the task
                 logger.warning("Interview scoring failed for session %s: %s", session.id, exc)
+
+        # Nothing recoverable (no recording transcription and no usable live backup) — resolve the
+        # "pending" status to a terminal one so the review page stops polling forever.
+        if session.transcript_status == "pending":
+            session.transcript_status = "failed"
+            if not (session.transcript or "").strip():
+                session.transcript = "No transcript could be recovered for this session."
 
         # Voice-tone and facial-affect analysis do NOT depend on the transcript text — voice
         # tone reads only the extracted audio WAV, and facial affect reads video frames
@@ -1134,6 +1272,8 @@ def _process_recordings_and_save(session_id: uuid.UUID):
             session.voice_tone_analysis = {"error": str(exc)}
 
         try:
+            if not session.recording_file_path:
+                raise RuntimeError("No recording available (candidate uploaded none before dropping)")
             with storage.decrypted_temp_copy(session.recording_file_path) as path:
                 frame_paths = extract_frames(path)
                 session.facial_affect_analysis = analyze_facial_affect(frame_paths)
@@ -1200,32 +1340,31 @@ def complete_session(
     session: InterviewSession = Depends(require_session_token),
     db: Session = Depends(get_db),
 ):
-    events = db.query(SignalEvent).filter(SignalEvent.session_id == session.id).all()
-    flags = integrity.fuse_signals(events)
-
-    for flag in flags:
-        db.add(IntegrityFlag(session_id=session.id, **flag))
-
-    score, needs_review = integrity.compute_integrity_score(flags)
-    session.integrity_score = score
-    session.integrity_needs_review = needs_review
-    session.status = SessionStatus.completed
-    session.completed_at = datetime.now(timezone.utc)
-
-    samples = db.query(SentimentSample).filter(SentimentSample.session_id == session.id).all()
-    if samples:
-        session.sentiment_trend = sentiment_aggregate.aggregate_sentiment(samples)
-
-    if session.recording_file_path:
-        session.transcript_status = "pending"
-        # Segment merging, WebM repair, and at-rest encryption all happen inside the
-        # background task now, not here — encrypting two 300MB recordings synchronously
-        # in this handler measured at ~5s of dead time the candidate's browser sat
-        # waiting on for the "Finish interview" click to resolve.
+    # Flush the latest live transcript to the durable backup before finalizing, so even if the
+    # recording is unusable the scorer has the full set of answered questions to fall back on.
+    _persist_live_snapshot(str(session.id), force=True)
+    # Segment merging, WebM repair, and at-rest encryption all happen inside the background task,
+    # not here — encrypting two 300MB recordings synchronously measured at ~5s of dead time the
+    # candidate's browser sat on for the "Finish interview" click to resolve.
+    if _finalize_session_core(session, db, reason="candidate_complete"):
         background_tasks.add_task(_process_recordings_and_save, session.id)
+    db.refresh(session)
+    return session
 
-    db.add(session)
-    db.commit()
+
+@router.post("/{session_id}/interviewer-complete", response_model=SessionOut)
+def interviewer_complete_session(
+    background_tasks: BackgroundTasks,
+    session: InterviewSession = Depends(require_interviewer_token),
+    db: Session = Depends(get_db),
+):
+    """Finalize + score an interview from the interviewer's side — the fallback for when the
+    candidate's laptop dies mid-interview and their browser never calls /complete. Processes
+    whatever partial recording was uploaded (and the live-transcript backup). Idempotent: a no-op
+    if the candidate already completed it."""
+    _persist_live_snapshot(str(session.id), force=True)
+    if _finalize_session_core(session, db, reason="interviewer_ended"):
+        background_tasks.add_task(_process_recordings_and_save, session.id)
     db.refresh(session)
     return session
 

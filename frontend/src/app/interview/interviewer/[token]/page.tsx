@@ -3,7 +3,7 @@
 import { useParams } from "next/navigation";
 import Image from "next/image";
 import { useEffect, useRef, useState, useCallback } from "react";
-import { BASE_URL, getJson, postForm, postJson } from "@/lib/api";
+import { BASE_URL, getJson, postForm, postJson, interviewerCompleteInterview } from "@/lib/api";
 import { useDialog } from "@/components/Dialog";
 import WebRTCRoom, { type WebRTCApi } from "@/components/WebRTCRoom";
 import DeviceSetupDialog, {
@@ -135,6 +135,11 @@ const CRITICAL_SIGNAL_TYPES: Set<SignalType> = new Set([
   "voice_mismatch",
   "external_display_detected",
   "teleprompter_reading",
+  // The candidate navigated away mid-interview (switched browser tab / lost window focus) —
+  // surfaced live as a toast, same as a second face, so the interviewer can react in the moment
+  // instead of only finding it in the post-interview signal log.
+  "tab_switch",
+  "window_blur",
   // Surfaced live rather than left for the post-interview review, which is the only point
   // at which it is useful: the interviewer can look at the candidate and ask. By the time
   // anyone reads the report, "were they reading notes or a phone?" is unanswerable.
@@ -487,7 +492,10 @@ export default function InterviewerCapturePage() {
 
   async function handleRateQuestion(rating: "strong_pass" | "needs_followup" | "inaccurate_scripted") {
     if (!session || !activeQuestion) return;
-    const accuracy = activeEvaluation?.accuracy_score ?? 80;
+    // Use the AI's real accuracy for this answer, or null if it hasn't evaluated yet — never a
+    // fabricated default (the old `?? 80` produced misleading "80/100" scores for un-evaluated
+    // answers, which then looked like they contradicted the interviewer's rating).
+    const accuracy = activeEvaluation?.accuracy_score ?? null;
     try {
       const res = await postJson<{ qa_evaluations: RatedQuestion[] }>(`/interviews/${session.id}/rate-question-answer`, {
         question_id: activeQuestion.id,
@@ -528,6 +536,25 @@ export default function InterviewerCapturePage() {
     }
   }, [session]);
 
+  // While the scorecard is open and post-interview scoring is still running ("pending"), re-fetch
+  // the report every few seconds so the "⏳ AI scoring…" indicator resolves to the real auto score
+  // on its own — the interviewer doesn't have to close and reopen the scorecard to see it land.
+  useEffect(() => {
+    if (!showScorecard || !session) return;
+    if (consolidatedReport?.transcript_status !== "pending") return;
+    const id = setInterval(async () => {
+      try {
+        const data = await getJson<Record<string, unknown>>(
+          `/interviews/${session.id}/consolidated-report`,
+        );
+        setConsolidatedReport(data); // does NOT reopen the modal if the user closed it
+      } catch {
+        /* transient — keep polling */
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [showScorecard, session, consolidatedReport?.transcript_status]);
+
   // Takes the choice as an argument rather than reading devicePrefs: this is called from
   // the same handler that sets that state, and a state update is not visible to the closure
   // that scheduled it — so reading it here would always see the previous value.
@@ -537,7 +564,11 @@ export default function InterviewerCapturePage() {
     setRecordingWarning(null);
     chunkFailuresRef.current = 0;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        // Processed audio (autoGainControl in particular) so the interviewer's recorded track is a
+        // usable level for transcription, not near-silent. Matches the candidate recording.
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
       streamRef.current = stream;
       // Joining muted has to mean muted here too. This recorder is independent of the call,
       // so without this the transcript would carry the interviewer's side of a conversation
@@ -584,6 +615,15 @@ export default function InterviewerCapturePage() {
     // the tracks and socket below are gone.
     if (notifyPeer) {
       webrtcApiRef.current?.notifyPeerEnded();
+    }
+
+    // Finalize + score the interview server-side from the interviewer's side. This is the fallback
+    // for when the candidate's laptop dies mid-interview: their browser never POSTs /complete, so
+    // without this the partial recording is never transcribed or scored (the blank "—" scorecard).
+    // Fired on BOTH the manual End Call and onPeerEnded (candidate ended/dropped). Idempotent on
+    // the server and best-effort — a failure here must not block tearing down the local call.
+    if (session?.id && session.interviewer_join_token) {
+      interviewerCompleteInterview(session.id, session.interviewer_join_token).catch(() => {});
     }
 
     // Two independent captures have to be released, and both are released here rather
@@ -1589,15 +1629,34 @@ export default function InterviewerCapturePage() {
                     <p className="text-xl font-extrabold text-blue-600 mt-0.5">
                       {Number(consolidatedReport.interview_qa_score).toFixed(0)}/100
                     </p>
-                    <span className="text-[10px] text-zinc-400">
-                      {Number(consolidatedReport.evaluated_questions_count ?? 0)} answer
-                      {Number(consolidatedReport.evaluated_questions_count ?? 0) === 1 ? "" : "s"} scored
-                    </span>
+                    {consolidatedReport?.transcript_status === "pending" ? (
+                      // A score is shown, but it's the interim live-eval average — the AI score is
+                      // still being computed in the background and will replace it automatically.
+                      <span className="text-[10px] text-amber-600 font-semibold animate-pulse">
+                        ⏳ AI scoring… (interim shown)
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-zinc-400">
+                        {Number(consolidatedReport.evaluated_questions_count ?? 0)} answer
+                        {Number(consolidatedReport.evaluated_questions_count ?? 0) === 1 ? "" : "s"} scored
+                      </span>
+                    )}
+                  </>
+                ) : consolidatedReport?.transcript_status === "pending" ? (
+                  // No score yet at all — transcription + AI scoring runs for ~30-60s after the call
+                  // ends. Make it obvious the score is coming, not missing.
+                  <>
+                    <p className="text-base font-extrabold text-amber-600 mt-0.5 animate-pulse">⏳ Scoring…</p>
+                    <span className="text-[10px] text-zinc-400">AI score in progress</span>
                   </>
                 ) : (
                   <>
                     <p className="text-xl font-extrabold text-zinc-400 mt-0.5">—</p>
-                    <span className="text-[10px] text-zinc-400">No answers evaluated</span>
+                    <span className="text-[10px] text-zinc-400">
+                      {consolidatedReport?.transcript_status === "failed"
+                        ? "Scoring unavailable"
+                        : "No answers evaluated"}
+                    </span>
                   </>
                 )}
               </div>
@@ -1609,9 +1668,24 @@ export default function InterviewerCapturePage() {
               </div>
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
                 <span className="text-[11px] font-bold text-zinc-500 uppercase">Proctoring</span>
-                <p className={`text-xl font-extrabold mt-0.5 ${consolidatedReport?.integrity_score != null ? "text-emerald-600" : "text-zinc-400"}`}>
-                  {consolidatedReport?.integrity_score != null ? `${Number(consolidatedReport.integrity_score).toFixed(0)}/100` : "Pending"}
-                </p>
+                {consolidatedReport?.integrity_score != null ? (() => {
+                  // Integrity score: 100 = clean, 0 = heavily flagged. Colour by band so a low
+                  // (flagged) score actually LOOKS alarming instead of a misleading green.
+                  // Bands mirror the backend: needs_review when < 85 (compute_integrity_score).
+                  const s = Number(consolidatedReport.integrity_score);
+                  const { color, label } =
+                    s >= 85 ? { color: "text-emerald-600", label: "Clean" }
+                    : s >= 60 ? { color: "text-amber-600", label: "Some flags" }
+                    : { color: "text-red-600", label: "Needs review" };
+                  return (
+                    <>
+                      <p className={`text-xl font-extrabold mt-0.5 ${color}`}>{s.toFixed(0)}/100</p>
+                      <span className={`text-[10px] font-semibold ${color}`}>{label}</span>
+                    </>
+                  );
+                })() : (
+                  <p className="text-xl font-extrabold mt-0.5 text-zinc-400">Pending</p>
+                )}
               </div>
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
                 <span className="text-[11px] font-bold text-zinc-500 uppercase">Interviewer Read</span>
@@ -1692,24 +1766,40 @@ export default function InterviewerCapturePage() {
             {/* Question Accuracy Scorecard */}
             {ratedQuestions.length > 0 && (
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-4 space-y-2.5">
-                <h4 className="text-xs font-bold text-zinc-700 uppercase">AI-Evaluated Question Scorecard</h4>
+                <h4 className="text-xs font-bold text-zinc-700 uppercase">Per-Question Scorecard</h4>
                 <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                  {ratedQuestions.map((rq, idx) => (
-                    <div key={idx} className="p-2.5 rounded-lg bg-surface border border-zinc-200 text-xs flex items-start justify-between gap-3 shadow-2xs">
-                      <div className="space-y-0.5">
-                        <p className="font-bold text-zinc-900">{rq.question_text}</p>
-                        {rq.concepts_covered?.length > 0 && (
-                          <p className="text-[11px] text-emerald-700 font-medium">Covered: {rq.concepts_covered.join(", ")}</p>
-                        )}
+                  {ratedQuestions.map((rq, idx) => {
+                    // Two independent signals — keep them visually distinct so they never look like
+                    // a contradiction: the AI's accuracy score vs the interviewer's own rating.
+                    // They legitimately disagree (AI judges the answer; the interviewer decides
+                    // whether to probe further).
+                    const ratingTone =
+                      rq.rating === "strong_pass" ? "text-emerald-700"
+                      : rq.rating === "needs_followup" ? "text-amber-700"
+                      : "text-red-700";
+                    return (
+                      <div key={idx} className="p-2.5 rounded-lg bg-surface border border-zinc-200 text-xs flex items-start justify-between gap-3 shadow-2xs">
+                        <div className="space-y-0.5">
+                          <p className="font-bold text-zinc-900">{rq.question_text}</p>
+                          {rq.concepts_covered?.length > 0 && (
+                            <p className="text-[11px] text-emerald-700 font-medium">Covered: {rq.concepts_covered.join(", ")}</p>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0 space-y-1">
+                          <div>
+                            <span className="font-bold text-blue-600">
+                              {rq.accuracy_score != null ? `${rq.accuracy_score.toFixed(0)}/100` : "—"}
+                            </span>
+                            <span className="block text-[9px] text-zinc-400 uppercase tracking-wide">AI accuracy</span>
+                          </div>
+                          <div>
+                            <span className={`block text-[10px] font-semibold capitalize ${ratingTone}`}>{rq.rating.replace("_", " ")}</span>
+                            <span className="block text-[9px] text-zinc-400 uppercase tracking-wide">Interviewer</span>
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-right shrink-0">
-                        <span className="font-bold text-blue-600">
-                          {rq.accuracy_score != null ? `${rq.accuracy_score.toFixed(0)}/100` : "—"}
-                        </span>
-                        <span className="block text-[10px] text-zinc-500 capitalize">{rq.rating.replace("_", " ")}</span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}

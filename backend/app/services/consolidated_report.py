@@ -104,6 +104,10 @@ def build_consolidated_report(db: Session, session_id: uuid.UUID) -> dict[str, A
         "fit_score_breakdown": candidate.score_breakdown if candidate else None,
         "interview_qa_score": interview_qa_score,
         "interview_score_source": interview_score_source,
+        # Lets the scorecard show a "scoring in progress" state: post-interview transcription +
+        # AI scoring runs in the background after the call ends, so for ~30-60s the auto score is
+        # not ready yet ("pending"). "done" = finished, "failed" = gave up, None = no recording.
+        "transcript_status": session.transcript_status,
         "interview_score_breakdown": interview_breakdown,
         "interview_knowledge": interview_knowledge,
         "interview_articulation": interview_articulation,
@@ -169,6 +173,81 @@ def build_consolidated_report_pdf(report: dict[str, Any]) -> bytes:
     pdf.cell(35, 6, "Date & Time:", 0, 0)
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(0, 6, _sanitize(str(report.get("interview_date"))), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+
+    # ---- Decision Summary --------------------------------------------------------------------
+    # One consolidated, at-a-glance block HR reads FIRST: every signal pulled together plus the
+    # specific things to look at before deciding. Deliberately NOT an automated hire/reject —
+    # the platform's stated philosophy is that AI signals are human-review aids. See below banner
+    # for the detailed numbers and the later sections for the full evidence.
+    _iv = report.get("interview_qa_score")
+    _src_lbl = {"auto": "AI, full interview", "live": "live per-question"}.get(
+        report.get("interview_score_source"), ""
+    )
+    _iv_txt = (f"{_iv:.0f}/100" + (f" [{_src_lbl}]" if _src_lbl else "")) if _iv is not None else "Not scored"
+    _fit = report.get("fit_score")
+    _fit_txt = f"{_fit:.0f}/100" if _fit is not None else "Not scored"
+    _integ = report.get("integrity_score")
+    if _integ is None:
+        _integ_txt = "Pending"
+    else:
+        _band = "Clean" if _integ >= 85 else ("Some flags" if _integ >= 60 else "Needs review")
+        _integ_txt = f"{_integ:.0f}/100 ({_band})"
+
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 8, "Decision Summary", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 10)
+    pdf.multi_cell(0, 5, _sanitize(
+        f"Interview: {_iv_txt}    AI Fit: {_fit_txt}    Proctoring: {_integ_txt}"),
+        new_x="LMARGIN", new_y="NEXT")
+
+    _lean = report.get("interview_lean") or report.get("interview_recommendation")
+    _conf = report.get("interview_confidence")
+    _synthesis = []
+    if _lean:
+        _synthesis.append(f"Advisory lean: {_lean}")
+    if _conf:
+        _synthesis.append(f"Assessment confidence: {str(_conf).capitalize()}")
+    if _synthesis:
+        pdf.multi_cell(0, 5, _sanitize("   |   ".join(_synthesis)), new_x="LMARGIN", new_y="NEXT")
+
+    _dec = report.get("interviewer_decision")
+    if _dec:
+        pdf.multi_cell(0, 5, _sanitize(f"Interviewer decision: {str(_dec).capitalize()}"),
+                       new_x="LMARGIN", new_y="NEXT")
+
+    # Key points for review — the concrete things that should change or confirm an HR decision.
+    _points: list[str] = []
+    if report.get("transcript_status") == "pending":
+        _points.append("Interview score is still being computed - re-open the report shortly.")
+    elif _iv is None:
+        _points.append("No reliable interview score (transcript too thin) - weigh the interviewer's "
+                       "read and resume fit more heavily.")
+    for _f in (report.get("interview_flags") or []):
+        _ft = str(_f.get("type", "")).replace("_", " ").capitalize()
+        _fe = str(_f.get("evidence", "")).strip()
+        _points.append(f"AI flag - {_ft}: {_fe}" if _fe else f"AI flag - {_ft}")
+    if report.get("integrity_needs_review"):
+        _points.append("Proctoring integrity needs human review (flagged moments listed below).")
+    _idv = report.get("identity_verification") or {}
+    _verdict = _idv.get("verdict")
+    if _verdict and _verdict not in ("match", "verified", "pass") and not _idv.get("cleared_by_hr"):
+        _points.append(f"Identity not confirmed (verdict: {_verdict}) - confirm before selecting.")
+
+    if _points:
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(0, 5, "Key points for review:", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", "", 9)
+        for _p in _points[:10]:
+            pdf.multi_cell(0, 5, _sanitize(f"- {_p}"), new_x="LMARGIN", new_y="NEXT")
+    else:
+        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(0, 5, "No blocking flags - clean, well-evidenced session.", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("Helvetica", "I", 8)
+    pdf.multi_cell(0, 4, _sanitize(
+        "Advisory only - these are review aids, not an automated hiring decision. HR makes the "
+        "final selection using the detail below."), new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
 
     # Executive Score Banner
@@ -291,17 +370,20 @@ def build_consolidated_report_pdf(report: dict[str, Any]) -> bytes:
     qa_evals = report.get("qa_evaluations") or []
     if qa_evals:
         pdf.set_font("Helvetica", "B", 12)
-        pdf.cell(0, 7, f"AI-Evaluated Question Scorecard ({len(qa_evals)} questions)", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 7, f"Per-Question Scorecard ({len(qa_evals)} questions)", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 9)
         for ev in qa_evals[:6]:
             q_txt = _sanitize(ev.get("question_text", "Question"))
             score = ev.get("accuracy_score")
-            score_str = f"Accuracy: {score:.0f}/100" if score is not None else "Accuracy: Pending"
+            # AI accuracy and the interviewer's rating are two independent signals — label each so
+            # they don't read as a contradiction (the AI judges the answer; the interviewer decides
+            # whether to probe further).
+            score_str = f"AI accuracy: {score:.0f}/100" if score is not None else "AI accuracy: n/a"
             rating = _sanitize(str(ev.get("rating", "")).replace("_", " ").capitalize())
             notes = _sanitize(ev.get("notes", "") or "")
 
             pdf.set_font("Helvetica", "B", 9)
-            pdf.multi_cell(0, 5, f"Q: {q_txt} [{score_str} | Rating: {rating}]", new_x="LMARGIN", new_y="NEXT")
+            pdf.multi_cell(0, 5, f"Q: {q_txt} [{score_str} | Interviewer: {rating}]", new_x="LMARGIN", new_y="NEXT")
             if notes:
                 pdf.set_font("Helvetica", "I", 8)
                 pdf.multi_cell(0, 4, f"  Notes: {notes}", new_x="LMARGIN", new_y="NEXT")

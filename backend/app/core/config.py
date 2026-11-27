@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     # this off is safe. Realtime is billed per minute of audio for BOTH sides of the call.
     openai_realtime_model: str = "gpt-live-transcribe"
     live_realtime_transcription_enabled: bool = True
+    # Pin the live transcription language (ISO-639-1), same as the recording path pins "en":
+    # without it the realtime model auto-detects and mis-transcribes accented English into another
+    # script (e.g. Telugu). Clear it ("") to let the model auto-detect if interviews stop being
+    # English-only.
+    openai_realtime_language: str = "en"
     storage_root: str = "../storage"
     cors_origins: list[str] = ["http://localhost:3000"]
 
@@ -51,6 +56,15 @@ class Settings(BaseSettings):
     # routing thresholds for the advisory lean
     interview_score_advance_at: int = 70
     interview_score_borderline_at: int = 50
+
+    # Crash resilience — finalize + score an interview even when the candidate never calls
+    # /complete (laptop died mid-interview). The watchdog sweeps sessions stuck in_progress.
+    interview_abandon_sweep_enabled: bool = True
+    interview_abandon_after_minutes: int = 10        # idle this long -> auto-finalize + score
+    interview_abandon_sweep_interval_seconds: int = 120
+    # Throttle for flushing the in-memory live transcript to the DB (per session), so the
+    # durable backup doesn't write on every transcribed word.
+    live_snapshot_min_persist_interval_seconds: float = 5.0
 
     # Signs the HR session cookie — rotating this logs everyone out. Required, with no
     # fallback: a guessable default here would let anyone forge a valid HR session cookie.
