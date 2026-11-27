@@ -65,6 +65,11 @@ def on_startup():
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'proctoring_tamper_detected'"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'screen_share_never'"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'sustained_downward_gaze'"))
+            # Integer -> double so a minimum of 1.5 years can be stored. Widening only:
+            # every existing whole-number threshold survives the cast unchanged.
+            conn.execute(text(
+                "ALTER TABLE jobs ALTER COLUMN min_years_experience TYPE DOUBLE PRECISION"
+            ))
             
             # Phase 1 & 3 Job and Candidate columns
             conn.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS weight_communication FLOAT DEFAULT 0.0;"))
