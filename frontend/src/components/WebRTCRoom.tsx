@@ -6,6 +6,7 @@ import type { IceServer } from "@/lib/types";
 import { LiveKitRoom, RoomAudioRenderer, useTracks, VideoTrack } from "@livekit/components-react";
 import { Track, Room, RoomEvent } from "livekit-client";
 import EyeTrackingOverlay, { GAZE_TONE } from "@/components/EyeTrackingOverlay";
+import DraggablePip from "@/components/DraggablePip";
 import type { GazeStatus } from "@/lib/eyeGazeTracker";
 
 /** Short forms for the in-video badge, which has far less room than the overlay's own. */
@@ -66,6 +67,11 @@ interface WebRTCRoomProps {
    * from there as usual; these are the starting position, not a lock. */
   initialCameraEnabled?: boolean;
   initialMicEnabled?: boolean;
+  /** Live camera state, so the self-view tile can be taken off screen while the camera is
+   * off instead of floating a black rectangle over the candidate. The page owns this: it
+   * is the thing calling toggleCamera, and WebRTCRoom cannot track it itself without
+   * adding another conditional-hook error to this file's baseline. */
+  localCameraOff?: boolean;
 }
 
 function wsBaseUrl(): string {
@@ -134,6 +140,7 @@ export default function WebRTCRoom({
   onGazeChange,
   initialCameraEnabled = true,
   initialMicEnabled = true,
+  localCameraOff = false,
 }: WebRTCRoomProps) {
   if (livekitToken && livekitUrl) {
     return (
@@ -151,6 +158,7 @@ export default function WebRTCRoom({
         onGazeChange={onGazeChange}
         initialCameraEnabled={initialCameraEnabled}
         initialMicEnabled={initialMicEnabled}
+        localCameraOff={localCameraOff}
       />
     );
   }
@@ -631,11 +639,14 @@ export default function WebRTCRoom({
           </div>
         </div>
 
-        {/* Candidate camera. Takes half the row beside the interviewer while nothing is being
-          * shared, and narrows to a side panel once the screen share claims the main stage. */}
+        {/* Candidate camera: the main stage. It gets the whole area while nothing is being
+          * shared, and narrows to a column once a screen share claims the room. The
+          * interviewer's own feed is a tile inside this panel rather than a half of the
+          * row — the candidate is what the interviewer is actually watching, and their own
+          * camera is off for most of the call anyway. */}
         <div
           className={`relative ${
-            hasRemoteScreen ? "w-full md:w-80" : "flex-1"
+            hasRemoteScreen ? "w-full md:w-80 shrink-0" : "flex-1"
           } min-h-[220px] bg-zinc-900 rounded-xl overflow-hidden border-2 transition-all duration-300 ${gazeBorderClass}`}
         >
           {!peerPresent && (
@@ -660,34 +671,25 @@ export default function WebRTCRoom({
             <span className={GAZE_TONE[gazeStatus].text}>{GAZE_BADGE_LABEL[gazeStatus]}</span>
           </div>
 
-        </div>
-
-        {/* Interviewer self-view: a full panel beside the candidate until a screen share
-          * starts, then a picture-in-picture so the shared screen gets the room.
-          *
-          * One element throughout, with only these classes changing. Writing this as a
-          * ternary over two <video> tags would remount it on every toggle, and srcObject is
-          * assigned exactly once when the camera is acquired - the self-view would go black
-          * the first time the candidate shared their screen, and stay black. */}
-        <div
-          className={
-            hasRemoteScreen
-              ? "absolute bottom-3 right-3 z-20 w-28 h-20 rounded-lg overflow-hidden border border-white/40 shadow-md bg-black"
-              : "relative flex-1 min-h-[220px] rounded-xl overflow-hidden border border-zinc-200 bg-zinc-900"
-          }
-        >
-          <video
-            ref={localVideoRef}
-            autoPlay
-            playsInline
-            muted
-            className="w-full h-full object-cover"
-          />
-          {!hasRemoteScreen && (
-            <div className="absolute top-2 left-2 px-2.5 py-1 rounded-md bg-white/95 shadow text-xs font-semibold text-zinc-800 border border-zinc-200 z-10">
+          {/* Interviewer self-view, floating inside the candidate's panel and draggable
+            * anywhere within it. Always this one element: a ternary over two <video> tags
+            * would remount it, and srcObject is assigned exactly once when the camera is
+            * acquired, so the tile would go black the first time the layout changed and
+            * stay black. DraggablePip hides rather than unmounts for the same reason. */}
+          <DraggablePip hidden={localCameraOff} label="Your camera — drag to move">
+            <video
+              ref={localVideoRef}
+              autoPlay
+              playsInline
+              muted
+              // The tile itself handles the drag; letting the video take the pointer first
+              // means a drag started on the picture does nothing.
+              className="w-full h-full object-cover pointer-events-none"
+            />
+            <span className="absolute bottom-0.5 left-1 text-[10px] font-semibold text-white/80 drop-shadow pointer-events-none">
               You
-            </div>
-          )}
+            </span>
+          </DraggablePip>
         </div>
       </div>
     );
@@ -735,6 +737,7 @@ function LiveKitRoomRenderer({
   onGazeChange,
   initialCameraEnabled = true,
   initialMicEnabled = true,
+  localCameraOff = false,
 }: {
   sessionId: string;
   token: string;
@@ -750,6 +753,7 @@ function LiveKitRoomRenderer({
   onGazeChange?: (isFocused: boolean, isTeleprompter?: boolean, status?: GazeStatus) => void;
   initialCameraEnabled?: boolean;
   initialMicEnabled?: boolean;
+  localCameraOff?: boolean;
 }) {
   const room = useMemo(() => new Room(), []);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -891,10 +895,11 @@ function LiveKitRoomRenderer({
           </div>
         )}
 
-        {/* Candidate camera: half the row beside the interviewer, a side panel once shared. */}
+        {/* Candidate camera: the main stage, narrowing to a column once a screen share
+          * claims the room. Mirrors the mesh layout above. */}
         <div
           className={`relative ${
-            remoteScreen ? "w-full md:w-80" : "flex-1"
+            remoteScreen ? "w-full md:w-80 shrink-0" : "flex-1"
           } min-h-[220px] bg-zinc-900 rounded-xl overflow-hidden border-2 border-emerald-500 ring-2 ring-emerald-500/30`}
         >
           {!peerPresent && (
@@ -908,23 +913,22 @@ function LiveKitRoomRenderer({
               className="w-full h-full object-cover"
             />
           )}
-        </div>
 
-        {/* Interviewer self-view: a panel of its own until a screen share starts, then a PIP. */}
-        {localCamera &&
-          (remoteScreen ? (
-            <VideoTrack
-              trackRef={localCamera}
-              className="absolute bottom-3 right-3 z-20 w-28 h-20 rounded-lg border border-white/40 shadow-md object-cover"
-            />
-          ) : (
-            <div className="relative flex-1 min-h-[220px] rounded-xl overflow-hidden border border-zinc-200 bg-zinc-900">
-              <VideoTrack trackRef={localCamera} className="w-full h-full object-cover" />
-              <div className="absolute top-2 left-2 px-2.5 py-1 rounded-md bg-white/95 shadow text-xs font-semibold text-zinc-800 border border-zinc-200 z-10">
+          {/* Interviewer self-view, floating inside the candidate's panel and draggable.
+            * Conditional rendering is safe on this path, unlike the mesh one: LiveKit's
+            * VideoTrack attaches its track on mount, so a remount re-attaches. */}
+          {localCamera && !localCameraOff && (
+            <DraggablePip label="Your camera — drag to move">
+              <VideoTrack
+                trackRef={localCamera}
+                className="w-full h-full object-cover pointer-events-none"
+              />
+              <span className="absolute bottom-0.5 left-1 text-[10px] font-semibold text-white/80 drop-shadow pointer-events-none">
                 You
-              </div>
-            </div>
-          ))}
+              </span>
+            </DraggablePip>
+          )}
+        </div>
         </LiveKitRoom>
       </div>
     );
