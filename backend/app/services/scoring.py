@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import date
 
 from app.models.job import Job, JobLevel
@@ -11,7 +12,9 @@ CATEGORIES = ("skills", "experience", "education", "certifications", "communicat
 # Bump whenever the system prompt, the rubric bands, or SCORE_TOOL change meaning. Cached
 # scores are keyed on this, so raising it re-scores everything under the new rubric
 # instead of serving numbers produced by the old one.
-PROMPT_VERSION = 3
+# 4: education completion is now computed in Python and handed to the model
+#    (_education_brief) instead of being inferred by it from raw year strings.
+PROMPT_VERSION = 4
 
 
 def _subscore_schema(criterion: str) -> dict:
@@ -237,6 +240,89 @@ def _experience_brief(exp: dict, today: date) -> str:
     return "\n".join(lines)
 
 
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+# Two different claims, which have to be told apart.
+#
+# OPEN_ENDED means the entry states no end at all ("2025 - Present"). The only year in that
+# string is the START year, so the usual "latest year mentioned is the end year" reading
+# gets it exactly backwards and calls an ongoing course finished.
+_OPEN_ENDED_RE = re.compile(
+    r"present|ongoing|till\s*date|to\s*date|continuing|current(?:ly)?\b", re.IGNORECASE
+)
+# EXPECTED means an end IS given but has not been reached yet ("Expected 2028"). Here the
+# year is the authority: if that date has since passed, the qualification is finished, and
+# the word only ever described the future at the time the resume was written.
+_EXPECTED_RE = re.compile(r"pursuing|expected|appearing|anticipated", re.IGNORECASE)
+
+
+def _education_brief(profile: dict, today: date) -> str:
+    """States whether each qualification is finished, so the model never decides that itself.
+
+    The same failure as _experience_brief, in the other direction. An entry reaches the
+    model as `{"degree": "Master of Computer Applications", "year": "2022-2024"}` and it has
+    to work out whether that is finished — against a present it does not know, so it uses
+    its training cutoff and reports a degree awarded two years ago as still being pursued.
+    That text goes straight onto the candidate's ATS page under "Education", where it reads
+    as a factual finding about someone's qualifications.
+
+    The year arithmetic is done here and the verdict handed over, rather than asking the
+    model to try harder. The parser's own `status` is used only as a fallback: it is another
+    model's guess, while the dates are arithmetic.
+    """
+    entries = profile.get("education")
+    if not isinstance(entries, list) or not entries:
+        return "Education: the profile lists no education entries."
+
+    lines = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        degree = str(entry.get("degree") or "Unnamed qualification").strip()
+        raw_year = str(entry.get("year") or "").strip()
+        parsed_status = str(entry.get("status") or "").strip().lower()
+
+        # Both markers turn up beside the degree as often as beside the dates
+        # ("MCA (Pursuing)", "B.E. — ongoing"), so check the two fields together.
+        both = f"{raw_year} {degree}"
+        open_ended = bool(_OPEN_ENDED_RE.search(both))
+        expected = bool(_EXPECTED_RE.search(both))
+        years = [int(m.group()) for m in _YEAR_RE.finditer(raw_year)]
+        end_year = max(years) if years else None
+
+        if open_ended:
+            # Checked before the years: in "2025 - Present" the only number present is the
+            # start, and reading it as the end would retire a course someone is still on.
+            verdict = "IN PROGRESS"
+        elif end_year is not None and end_year < today.year:
+            verdict = "COMPLETED"
+        elif end_year is not None and end_year > today.year:
+            verdict = "IN PROGRESS"
+        elif end_year is not None:
+            # Ends in the current year. People list the year they finished far more often
+            # than one they are part-way through, so this is completed unless the entry
+            # itself claims otherwise.
+            verdict = "IN PROGRESS" if expected else "COMPLETED"
+        elif expected:
+            verdict = "IN PROGRESS"
+        elif parsed_status in ("completed", "in_progress"):
+            verdict = "COMPLETED" if parsed_status == "completed" else "IN PROGRESS"
+        else:
+            verdict = "STATUS NOT STATED"
+
+        lines.append(f"- {degree} ({raw_year or 'no dates given'}): {verdict}")
+
+    if not lines:
+        return "Education: the profile lists no education entries."
+
+    return (
+        "Education status, already determined from each entry's own dates against "
+        f"{today.isoformat()}. Use these verdicts exactly as given — do not re-read the "
+        "year strings and do not re-derive them. In particular, never describe a COMPLETED "
+        "qualification as being pursued, studied for, or ongoing, at any degree level:\n"
+        + "\n".join(lines)
+    )
+
+
 def score_candidate(
     profile: dict, job: Job, today: date | None = None
 ) -> tuple[float, float, float, list[str], dict, dict, dict]:
@@ -249,6 +335,7 @@ def score_candidate(
     today = today or date.today()
     redacted = _redact_for_scoring(profile)
     experience_brief = _experience_brief(analyze_experience(profile, today=today), today)
+    education_brief = _education_brief(profile, today)
     guidance = FRESHER_GUIDANCE if job.level == JobLevel.fresher else EXPERIENCED_GUIDANCE
     system = (
         "You are an explainable resume-screening scorer for an ATS. Score each category "
@@ -267,6 +354,14 @@ def score_candidate(
         "has already passed is finished, however recent it looks. The professional "
         "experience total has already been measured from the employment dates and is given "
         "to you — score on that figure rather than working it out again. "
+        # Without this the education reasons contradicted the brief that was sitting right
+        # above them in the same message: a master's finished two years ago was written up
+        # as "currently pursuing", because the model preferred the raw year string in the
+        # profile JSON to the verdict already computed for it.
+        "Each qualification's completion status has likewise already been determined and is "
+        "given to you. Describe every qualification using the status stated there, not the "
+        "raw year strings in the profile JSON, and apply that equally to bachelor's and "
+        "master's degrees. "
         + guidance
     )
     user_content = (
@@ -276,6 +371,7 @@ def score_candidate(
         f"Core skills: {', '.join(getattr(job, 'core_skills', []) or [])}\n"
         f"Secondary skills: {', '.join(getattr(job, 'secondary_skills', []) or [])}\n\n"
         f"{experience_brief}\n\n"
+        f"{education_brief}\n\n"
         f"Candidate profile (JSON):\n{json.dumps(redacted, indent=2)}"
     )
     # Memoized so that re-uploading the same resume to the same job returns the same
@@ -305,6 +401,10 @@ def score_candidate(
             # it genuinely has.
             "as_of_month": today.isoformat()[:7],
             "measured_experience": experience_brief,
+            # Same reasoning as measured_experience: it is derived from today's date, so a
+            # score cached while a degree was still running must not be served back once it
+            # has finished.
+            "education_status": education_brief,
         },
     )
     result = call_tool(

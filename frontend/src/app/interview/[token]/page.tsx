@@ -412,8 +412,19 @@ function IdentityCheck({
           <label className="block text-sm font-medium mb-1">
             Voice Verification: Read this sentence aloud:
           </label>
+          {/* Built as one string rather than as JSX text around an expression.
+            *
+            * Written the obvious way — `is {session.candidate_name} and I am` — this read
+            * "...Candidateand I am...". The space is present in the source, but Turbopack
+            * strips the leading whitespace of a text node that follows an expression
+            * container, so the three children compile to "My name is ", the name, and
+            * "and I am ready...". (Babel keeps it, which is why the pattern looks safe.)
+            * A template literal has no JSX whitespace semantics to lose.
+            *
+            * Trimmed because the name comes from a parsed resume and arrives with whatever
+            * spacing the PDF had, which would otherwise show up as a gap mid-sentence. */}
           <p className="bg-zinc-50 border border-zinc-200 rounded p-2 text-sm italic font-medium">
-            &ldquo;My name is {session.candidate_name} and I am ready to start my interview.&rdquo;
+            {`“My name is ${(session.candidate_name ?? "").trim()} and I am ready to start my interview.”`}
           </p>
           <div className="flex items-center gap-2">
             <button

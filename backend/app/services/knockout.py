@@ -64,6 +64,17 @@ def _lpa(rupees: float) -> str:
     return f"{rupees / RUPEES_PER_LAKH:.2f}".rstrip("0").rstrip(".") + " LPA"
 
 
+def _years(value: float) -> str:
+    """Years without a pointless decimal: 2.0 -> "2", 1.5 -> "1.5".
+
+    Both sides of this comparison are floats — the candidate's measured experience always
+    was (experience.py rounds to one decimal), and the job threshold now is too. Rendered
+    raw, a perfectly ordinary rule reads "Requires 2.0+ yrs experience, employment history
+    shows 1.0", which looks like a machine talking rather than a reason a person wrote.
+    """
+    return f"{value:.1f}".rstrip("0").rstrip(".")
+
+
 def check_knockout(profile: dict, job: Job) -> tuple[bool, list[str]]:
     reasons: list[str] = []
 
@@ -80,8 +91,8 @@ def check_knockout(profile: dict, job: Job) -> tuple[bool, list[str]]:
             source = "employment history shows" if measured else "resume states"
             qualifier = " (approx.)" if measured and exp["approximate"] else ""
             reasons.append(
-                f"Requires {job.min_years_experience}+ yrs experience, "
-                f"{source} {years}{qualifier}"
+                f"Requires {_years(job.min_years_experience)}+ yrs experience, "
+                f"{source} {_years(years)}{qualifier}"
             )
 
     # A remote role shouldn't knock candidates out for location at all, regardless of

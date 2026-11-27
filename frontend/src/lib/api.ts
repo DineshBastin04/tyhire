@@ -47,6 +47,59 @@ function formatValidationErrors(detail: unknown[]): string | null {
   return lines.length > 0 ? lines.join("\n") : null;
 }
 
+export interface ParsedValidationErrors {
+  /** Keyed by the API field name, e.g. `title`, `salary_band_max`. */
+  fields: Record<string, string>;
+  /** Messages belonging to the whole payload rather than one field — a model-level rule
+   * such as "minimum salary must not exceed the maximum" has `loc: ["body"]` and no field
+   * to sit under, so it needs somewhere else to go. */
+  general: string[];
+}
+
+/**
+ * Splits a 422 into per-field messages so a form can show each one under the field it is
+ * about, instead of printing the lot at the bottom.
+ *
+ * `ApiError.message` already carries a readable summary (formatValidationErrors above) and
+ * stays the right thing for a toast. This is for the other case: a form that owns the
+ * fields and can point at them. Anything that is not a 422 returns nothing, so a caller
+ * can ask unconditionally and fall back to the message.
+ */
+export function parseFieldErrors(error: unknown): ParsedValidationErrors {
+  const empty: ParsedValidationErrors = { fields: {}, general: [] };
+  if (!(error instanceof ApiError) || error.status !== 422) return empty;
+
+  let detail: unknown;
+  try {
+    detail = (JSON.parse(error.body) as { detail?: unknown }).detail;
+  } catch {
+    return empty;
+  }
+  if (!Array.isArray(detail)) return empty;
+
+  const fields: Record<string, string> = {};
+  const general: string[] = [];
+  for (const item of detail) {
+    if (!item || typeof item !== "object") continue;
+    const { msg, loc } = item as { msg?: unknown; loc?: unknown };
+    if (typeof msg !== "string" || !msg.trim()) continue;
+    // Pydantic v2 prefixes anything raised from a custom validator with "Value error, ".
+    const text = msg.replace(/^value error,\s*/i, "").trim();
+    const path = Array.isArray(loc)
+      ? loc.filter((part): part is string => typeof part === "string" && part !== "body")
+      : [];
+    const field = path[0];
+    // First message per field wins: a field with two complaints is still one field, and a
+    // box can only usefully say one thing at a time.
+    if (field) {
+      if (!fields[field]) fields[field] = text;
+    } else {
+      general.push(text);
+    }
+  }
+  return { fields, general };
+}
+
 function extractDetail(status: number, statusText: string, body: string): string {
   try {
     const parsed = JSON.parse(body);

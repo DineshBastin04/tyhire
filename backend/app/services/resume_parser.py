@@ -16,12 +16,16 @@ PARSE_PARAMETERS = {
                 "properties": {
                     "degree": {"type": "string"},
                     "institution": {"type": "string"},
+                    # Kept verbatim from the resume. The scorer re-derives completion from
+                    # this itself (services/scoring.py _education_brief), so an unparseable
+                    # or missing status is recoverable as long as the dates survive.
                     "year": {"type": "string"},
                     "grade": {"type": "string"},
                     "status": {
                         "type": "string",
                         "enum": ["completed", "in_progress"],
                         "description": (
+                            "Required on every entry — never omit it. "
                             "Decided against the current date given in the user message. "
                             "'completed' when the end year is on or before that date — a "
                             "finished degree does not become in-progress just because it is "
@@ -30,6 +34,12 @@ PARSE_PARAMETERS = {
                         ),
                     },
                 },
+                # Without this the model simply left `status` out: of 12 education entries
+                # parsed before this was added, not one carried it. The field existed and
+                # was documented, but an optional field on a nested item is the first thing
+                # dropped — so every downstream consumer fell back to guessing completion
+                # from a bare "2024-2026" string, and read a finished master's as ongoing.
+                "required": ["degree", "status"],
             },
         },
         "work_history": {
@@ -115,13 +125,20 @@ SYSTEM_PROMPT = (
     # The date is given in the user message so none of it has to be guessed.
     "The user message states the current date. Treat that as today and use no other date. "
     "'Present', 'Current' and 'Ongoing' all run up to it. A date range whose end has "
-    "already passed is finished, however recent it looks."
+    "already passed is finished, however recent it looks. "
+    # Said here as well as in the field description because this is the one that kept being
+    # skipped, and a candidate shown as still studying when they graduated two years ago is
+    # a visible, repeatable error in front of the hiring manager.
+    "Give every education entry an explicit `status`, including degrees above the first: a "
+    "master's with a stated end year that has passed is 'completed', not 'in_progress'."
 )
 
 
 # Bump when SYSTEM_PROMPT or PARSE_TOOL changes meaning, so previously cached profiles
 # are not served under a prompt that would now extract something different.
-PROMPT_VERSION = 3
+# 4: education `status` made required and restated in the system prompt — v3 defined the
+#    field but left it optional, and it was never once emitted.
+PROMPT_VERSION = 4
 
 
 def parse_resume(resume_text: str, today: date | None = None) -> dict:

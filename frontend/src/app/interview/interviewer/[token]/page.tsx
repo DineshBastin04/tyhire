@@ -1009,6 +1009,9 @@ export default function InterviewerCapturePage() {
                   extraVideoTrack={screenTrack}
                   initialCameraEnabled={devicePrefs.cameraEnabled}
                   initialMicEnabled={devicePrefs.micEnabled}
+                  // Takes the self-view tile off the candidate's video while the camera is
+                  // off, which is most of a typical interview.
+                  localCameraOff={cameraOff}
                   enableEyeTracking={true}
                   onGazeChange={(focused, isTeleprompter, status) => {
                     // Same fallback as WebRTCRoom's own handler: if a caller ever omits the
