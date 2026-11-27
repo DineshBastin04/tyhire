@@ -17,10 +17,13 @@ const CATEGORIES = ["skills", "experience", "education", "certifications", "comm
 const MANUAL_ADJUSTMENT_LIMIT = 20;
 
 export default function CandidateDetailPage() {
-  const { prompt, toast } = useDialog();
+  const { prompt, toast, confirm } = useDialog();
   const { candidateId } = useParams<{ candidateId: string }>();
   const router = useRouter();
   const [candidate, setCandidate] = useState<Candidate | null>(null);
+  // Re-scoring makes two LLM calls (parse, then score) and takes a few seconds, so the
+  // button has to say so — otherwise it reads as having done nothing and gets pressed again.
+  const [rescoring, setRescoring] = useState(false);
   const [sessions, setSessions] = useState<InterviewSession[]>([]);
   const [notFound, setNotFound] = useState(false);
   const [interviewSession, setInterviewSession] = useState<InterviewSession | null>(null);
@@ -61,6 +64,30 @@ export default function CandidateDetailPage() {
       refresh();
     } catch (err) {
       showError(err, "Could not apply the score adjustment.");
+    }
+  }
+
+  // Re-reads the resume on disk and regenerates the evaluation. Needed because a candidate
+  // is otherwise scored exactly once, at upload, and never again — so a correction to the
+  // rubric or the parser never reaches anyone already in the system, and re-uploading the
+  // same CV is caught by duplicate detection rather than re-scoring them.
+  async function handleRescore() {
+    const confirmed = await confirm({
+      title: "Re-run the AI evaluation?",
+      description:
+        "Re-reads the stored resume and regenerates the scores and breakdown using the current rubric. Your own decision, score adjustment and notes are kept.",
+      confirmLabel: "Re-run evaluation",
+    });
+    if (!confirmed) return;
+    setRescoring(true);
+    try {
+      await postJson(`/candidates/${candidateId}/rescore`, {});
+      refresh();
+      toast({ variant: "success", message: "AI evaluation regenerated." });
+    } catch (err) {
+      showError(err, "Could not re-run the AI evaluation.");
+    } finally {
+      setRescoring(false);
     }
   }
 
@@ -180,9 +207,19 @@ export default function CandidateDetailPage() {
           <h1 className="text-xl font-semibold mt-1">
             {candidate.full_name ?? candidate.email ?? "Unnamed candidate"}
           </h1>
-          <button onClick={handleDownloadFitReport} className="btn-outline text-xs px-2 py-1">
-            Download fit report (PDF)
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleRescore}
+              disabled={rescoring}
+              className="btn-outline text-xs px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Re-reads the stored resume and regenerates the AI scores and breakdown"
+            >
+              {rescoring ? "Re-evaluating…" : "Re-run AI evaluation"}
+            </button>
+            <button onClick={handleDownloadFitReport} className="btn-outline text-xs px-2 py-1">
+              Download fit report (PDF)
+            </button>
+          </div>
         </div>
         <p className="text-sm text-zinc-500">
           {candidate.email} {candidate.phone && `· ${candidate.phone}`}
