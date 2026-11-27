@@ -47,10 +47,15 @@ KNOWLEDGE_TOOL = {
     "function": {
         "name": "extract_answer_knowledge",
         "description": (
-            "Extract each question/answer exchange from an interview transcript and score ONLY the "
-            "candidate's knowledge — the correctness and substance of the claims. Do NOT reward or "
-            "penalise phrasing, fluency, grammar or confidence here. Never invent questions or "
-            "answers that are not in the transcript."
+            "Extract the genuine TECHNICAL / role-relevant question-answer exchanges from an "
+            "interview transcript and score ONLY the candidate's knowledge — the correctness and "
+            "substance of the claims. Do NOT reward or penalise phrasing, fluency, grammar or "
+            "confidence here. IGNORE and do NOT list non-technical exchanges: greetings and small "
+            "talk, personal/rapport questions (how are you, where are you from, how was your "
+            "weekend), scheduling/logistics chatter, connection or setup checks (can you hear me, is "
+            "this working, your screen is frozen), and transcription noise or filler. The interviewer "
+            "need not ask every suggested question — 2-3 real technical questions is a complete "
+            "interview. Never invent questions or answers that are not in the transcript."
         ),
         "parameters": {
             "type": "object",
@@ -58,9 +63,10 @@ KNOWLEDGE_TOOL = {
                 "enough_signal": {
                     "type": "boolean",
                     "description": (
-                        "True only if there is enough substantive candidate speech to fairly judge "
-                        "the interview. False for an empty/near-empty transcript or one with no real "
-                        "answers."
+                        "True only if there is enough substantive TECHNICAL candidate speech to "
+                        "fairly judge the interview. False for an empty/near-empty transcript, one "
+                        "that is only greetings/small talk/logistics, or one with no real technical "
+                        "answers. Base this on genuine technical content, not raw transcript length."
                     ),
                 },
                 "summary": {
@@ -69,7 +75,7 @@ KNOWLEDGE_TOOL = {
                 },
                 "questions": {
                     "type": "array",
-                    "description": "One entry per distinct answered exchange actually found in the transcript.",
+                    "description": "One entry per distinct TECHNICAL/role-relevant answered exchange actually found in the transcript. Do NOT include greetings, personal/rapport questions, logistics/scheduling, setup/connection checks, or noise.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -102,7 +108,12 @@ KNOWLEDGE_SYSTEM = (
     "confident-sounding filler and do not invent questions that were never asked. Mark asr_suspect "
     "when technical terms look garbled by speech-to-text, because transcription loses words and the "
     "candidate should not be penalised for that. Pair an initial question and its deeper follow-up "
-    "by giving them the same topic label. If there is too little to judge, set enough_signal=false."
+    "by giving them the same topic label. If there is too little to judge, set enough_signal=false. "
+    "Interviews also contain greetings, small talk, personal/rapport questions, scheduling and "
+    "connection-check chatter, and transcription noise — EXCLUDE all of that entirely: do not list it "
+    "as a question and do not let it affect the score. The interviewer may ask only a few questions "
+    "(2-3 real technical questions is a complete interview), so judge the technical answers that ARE "
+    "present rather than expecting a fixed number."
 )
 
 # --- Pass 2: articulation only ----------------------------------------------------------------
@@ -238,15 +249,25 @@ def score_interview(transcript: str | None, job_context: str = "this role") -> d
     summary = (k_result.get("summary") or "").strip()
 
     # --- Step 2: gate -------------------------------------------------------------------------
+    # Hard floor: ONLY refuse to score when there is genuinely nothing to judge — the model itself
+    # says there isn't enough signal, there are no answers at all, or candidate speech is below a
+    # bare floor. A *thin but real* interview (e.g. the candidate's laptop died after 1-2 answers)
+    # is still scored by the AI below; it's just marked `thin_interview` so the number is clearly
+    # low-confidence. This implements "empty -> can't score; any real answer -> let the AI score it."
     if (
         not k_result.get("enough_signal")
-        or len(raw_questions) < settings.interview_score_min_questions
-        or candidate_words < settings.interview_score_min_candidate_words
+        or len(raw_questions) < settings.interview_score_floor_questions
+        or candidate_words < settings.interview_score_floor_candidate_words
     ):
         return _not_scored(
             summary
             or "The interview did not contain enough answered questions or candidate speech to score."
         )
+    # Below the full-confidence thresholds but above the floor: score, but flag as thin.
+    thin_interview = (
+        len(raw_questions) < settings.interview_score_min_questions
+        or candidate_words < settings.interview_score_min_candidate_words
+    )
 
     # Pass 2 — articulation for exactly the pass-1 questions.
     articulation_by_id = _run_articulation_pass(text, raw_questions)
@@ -277,7 +298,7 @@ def score_interview(transcript: str | None, job_context: str = "this role") -> d
             "weight": round(weight, 3),
         })
 
-    if len(per_q) < settings.interview_score_min_questions:
+    if len(per_q) < settings.interview_score_floor_questions:
         return _not_scored(
             summary or "Too few scorable answers were found in the transcript to produce a score."
         )
@@ -294,6 +315,18 @@ def score_interview(transcript: str | None, job_context: str = "this role") -> d
 
     # --- Step 4: mismatch flags ---------------------------------------------------------------
     flags: list[dict[str, str]] = []
+
+    # Thin interview: scored, but below the full-confidence thresholds, so the number rests on
+    # little data. Flagged (not hidden) and — because any flag forces the needs-review lean below —
+    # routed to a human with low confidence rather than presented as a confident verdict.
+    if thin_interview:
+        flags.append({
+            "type": "thin_interview",
+            "evidence": (
+                f"Only {len(per_q)} scorable answer(s) and {candidate_words} candidate words — "
+                "below the full-confidence threshold, so this score rests on limited data."
+            ),
+        })
 
     # Knows it, explains it badly -> false negative.
     fn_count = sum(
@@ -348,10 +381,11 @@ def score_interview(transcript: str | None, job_context: str = "this role") -> d
 
     conf_points = 0
     reasons: list[str] = []
+    # 2-3 technical questions is a complete interview, so 2+ earns a confidence point (5+ earns more).
     if scored_n >= 5:
         conf_points += 2
         reasons.append(f"{scored_n} questions scored")
-    elif scored_n >= 3:
+    elif scored_n >= 2:
         conf_points += 1
         reasons.append(f"{scored_n} questions scored")
     if followups_answered >= 2:

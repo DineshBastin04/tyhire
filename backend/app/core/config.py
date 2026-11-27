@@ -38,8 +38,20 @@ class Settings(BaseSettings):
     # STARTING value, not a validated one — tune them on interviews where a human's final call
     # disagreed with the AI (see PROJECT_NOTES). Nothing here auto-rejects; it produces an
     # advisory lean + flags for a human.
-    interview_score_min_questions: int = 3        # gate: fewer scored answers than this -> Not scored
-    interview_score_min_candidate_words: int = 150  # gate: less candidate speech than this -> Not scored
+    # FULL-confidence thresholds. An interviewer does NOT have to ask every AI-suggested question —
+    # 2-3 genuine technical questions is a complete interview — so these are deliberately low. Only
+    # TECHNICAL/role-relevant Q&A counts toward them; greetings, small talk, personal questions and
+    # setup chatter are filtered out in the knowledge pass (see interview_scorer.py) and never count.
+    interview_score_min_questions: int = 2        # 2+ real technical answers -> a normal, full score
+    interview_score_min_candidate_words: int = 100  # FULL-confidence threshold for candidate speech
+    # Hard floor BELOW the full-confidence thresholds above. Fewer scorable answers / candidate words
+    # than THESE and the interview is genuinely unscoreable -> "Not scored". BETWEEN the floor and the
+    # min_* thresholds the interview is still scored by the AI, but flagged `thin_interview` (low
+    # confidence, routed to human review) instead of hidden — a real-but-short interview (e.g. the
+    # candidate's laptop died after 1 answer) still gives HR a number to work from. Rule of thumb:
+    # empty transcript -> can't score; any real technical answer -> let the AI score it.
+    interview_score_floor_questions: int = 1
+    interview_score_floor_candidate_words: int = 30
     interview_score_wa: float = 0.10              # articulation weight in the overall (one value, all roles)
     interview_score_articulation_cap: int = 15    # most points weak articulation can pull the score down
     interview_score_asr_suspect_weight: float = 0.5  # weight multiplier for ASR-garbled answers

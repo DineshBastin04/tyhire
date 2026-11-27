@@ -396,6 +396,51 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-27 — Scoring: filter non-technical chatter + treat 2-3 questions as a complete interview
+- **What:** Two refinements on top of the graduated-gate change below. (1) The knowledge pass now
+  only extracts genuine **technical/role-relevant** Q&A and is explicitly told to EXCLUDE greetings,
+  small talk, personal/rapport questions, scheduling/logistics chatter, connection/setup checks
+  ("can you hear me", "is this working"), and transcription noise — so that junk no longer gets
+  counted as (weak) answers that pollute the score or inflate the question count. (2) An interviewer
+  need not ask every AI-suggested question, so lowered the full-confidence thresholds:
+  `interview_score_min_questions` 3 → **2**, `interview_score_min_candidate_words` 150 → **100**, and
+  the confidence tier `scored_n >= 3` → `>= 2`. A clean 2-3 technical-question interview is now a
+  normal, full-confidence score — not flagged `thin_interview`.
+- **Why:** Real interviews stop at 2-3 questions and are full of rapport/setup chatter (the "sri ram"
+  transcript had "let's meet in the office", "J.S. Harrod" setup lines ×7, "Oh this is broken").
+  Counting that as technical Q&A, or demanding 3+ questions, produced wrong/blank scores.
+- **Files:** `backend/app/core/config.py` (thresholds reworded + lowered),
+  `backend/app/services/interview_scorer.py` (KNOWLEDGE_TOOL description, `enough_signal`/`questions`
+  field hints, KNOWLEDGE_SYSTEM — all now exclude non-technical exchanges; confidence tier `>= 2`).
+- **Verification:** Read-only re-score of the "sri ram" transcript (no DB write): noise filtered,
+  2 technical answers kept → **overall 36.0, K 35 / A 45, confidence MEDIUM, flags [], lean "Below
+  bar"** (vs. the earlier `thin_interview`/low-confidence, and the original `insufficient_data` blank).
+
+### 2026-11-27 — Scoring: graduate the gate so real-but-short interviews get a score (not a blank)
+- **What:** `score_interview` hard-refused (`insufficient_data` → "No answers evaluated") whenever an
+  interview had fewer than `interview_score_min_questions` (3) answered questions OR fewer than
+  `interview_score_min_candidate_words` (150) candidate words — bailing out *before* producing any
+  number. Diagnosed on a real "sri ram" session: transcript was NOT empty (3528 chars, AI even
+  summarized it), the candidate just answered only **2** questions before the call died, so the
+  `<3 questions` gate blanked it. Split the gate into two levels: a **hard floor**
+  (`interview_score_floor_questions`=1, `interview_score_floor_candidate_words`=30 — below this it's
+  genuinely unscoreable → "Not scored") and the existing min_* values which are now **full-confidence
+  thresholds**. Between floor and thresholds the AI still scores the interview, but it's tagged with a
+  new `thin_interview` flag → low confidence → routed to human review (any flag already forces the
+  needs-review lean). The AI always did the scoring; this only removes the code's over-strict refusal.
+- **Why:** "Empty transcript → nobody can score; any real answer → let the AI score it." A candidate
+  whose laptop dies after 2 solid answers should give HR a low-confidence number to act on, not a
+  blank. Switching to AI-only scoring would NOT have fixed this — the blank was the gate, not the math
+  (the AI itself produces every knowledge/articulation number).
+- **Files:** `backend/app/core/config.py` (`interview_score_floor_questions`,
+  `interview_score_floor_candidate_words`; reworded min_* as full-confidence thresholds),
+  `backend/app/services/interview_scorer.py` (graduated gate, `thin_interview` flag).
+- **Verification:** Read-only re-score of the stored "sri ram" transcript in the backend container:
+  before = `insufficient_data`/`overall=null`; after = **overall 36.5, K 35 / A 50, confidence low,
+  flags `[thin_interview]`, lean "Needs human review"** — 2 scorable answers, 278 candidate words.
+  No DB write. (Noted separately: that transcript's word count is inflated by live-snapshot ↔ recording
+  duplication — a dedup pass is a follow-up, didn't block scoring.)
+
 ### 2026-11-27 — Live transcription: pin language (was mis-transcribing English into other scripts)
 - **What:** The realtime live-transcription path (`realtime_transcribe.py`, `gpt-live-transcribe`)
   sent `session.update` with the model but **no language**, so it auto-detected and mis-transcribed
