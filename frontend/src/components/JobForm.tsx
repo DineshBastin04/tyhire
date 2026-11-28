@@ -1,9 +1,10 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { postJson } from "@/lib/api";
+import { parseFieldErrors, postJson } from "@/lib/api";
 import type { Job, JobLevel, WorkMode } from "@/lib/types";
 import { getScoreLabel, STRICTNESS_PRESETS, type StrictnessKey } from "@/lib/scoreLabel";
+import { lpaToRupees, rupeesToLpaInput } from "@/lib/salary";
 
 type WeightCategory = "skills" | "experience" | "education" | "certifications" | "communication";
 
@@ -172,7 +173,15 @@ export default function JobForm({
   submitLabel: string;
 }) {
   const [submitting, setSubmitting] = useState(false);
+  // Reserved for problems that belong to the whole form — a network failure, or a
+  // model-level API rule with no single field to sit under. Anything that is about one
+  // field goes in fieldErrors and is rendered beneath that field instead.
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  // Kept apart from both: a failed AI draft is not a validation problem, and showing it in
+  // the form-level slot put "could not generate a suggestion" at the foot of a long form,
+  // nowhere near the button that had just been pressed.
+  const [suggestError, setSuggestError] = useState<string | null>(null);
   const [suggesting, setSuggesting] = useState(false);
 
   const [title, setTitle] = useState(defaultValues?.title ?? "");
@@ -200,12 +209,48 @@ export default function JobForm({
   const [maxNoticeDays, setMaxNoticeDays] = useState(
     defaultValues?.max_notice_period_days != null ? String(defaultValues.max_notice_period_days) : ""
   );
-  const [salaryMin, setSalaryMin] = useState(
-    defaultValues?.salary_band_min != null ? String(defaultValues.salary_band_min) : ""
-  );
-  const [salaryMax, setSalaryMax] = useState(
-    defaultValues?.salary_band_max != null ? String(defaultValues.salary_band_max) : ""
-  );
+  // Held as the lakhs figure that is typed and shown; converted to rupees on submit.
+  const [salaryMin, setSalaryMin] = useState(rupeesToLpaInput(defaultValues?.salary_band_min));
+  const [salaryMax, setSalaryMax] = useState(rupeesToLpaInput(defaultValues?.salary_band_max));
+
+  // Checked live rather than on submit, so a band entered the wrong way round is flagged at
+  // the field while the user is still looking at it. lpaToRupees returns null for blank or
+  // unparseable input, so this fires only when both ends are real figures — a half-filled
+  // band is incomplete, not contradictory, and `required` already covers that case.
+  const salaryMinRupees = lpaToRupees(salaryMin);
+  const salaryMaxRupees = lpaToRupees(salaryMax);
+  const salaryOrderInvalid =
+    salaryMinRupees !== null && salaryMaxRupees !== null && salaryMinRupees > salaryMaxRupees;
+  // A maximum of 0 is the one entry that inverts the field's meaning: the max is the
+  // eligibility ceiling, so 0 knocks out every candidate who states a salary. `required`
+  // and min={0} both accept it, and 0 is not greater than 0, so the ordering rule above
+  // never fired either. The minimum is deliberately not held to this — only the maximum
+  // drives the knockout, so a band of "0 to 8" reads as "up to 8 LPA" and is a real band.
+  const salaryMaxZero = salaryMaxRupees !== null && salaryMaxRupees <= 0;
+  const salaryBandInvalid = salaryOrderInvalid || salaryMaxZero;
+
+  /**
+   * One message per skills field, from whichever source has something to say.
+   *
+   * There are two: a live check while typing, and whatever the last submit produced. They
+   * are the same message, so they share a slot — showing both would stack two identical
+   * red lines under one input. The live check stays silent until something has been typed,
+   * because an untouched field is incomplete rather than wrong and `required` already
+   * covers that with the browser's own message.
+   */
+  function skillsError(key: string, isEmpty: boolean, raw: string): string | undefined {
+    if (fieldErrors[key]) return fieldErrors[key];
+    return isEmpty && raw.length > 0 ? SKILLS_MESSAGE : undefined;
+  }
+
+  // The browser's `required` attribute only asks whether the box is non-empty, and a space
+  // is non-empty — so " " satisfied it, splitList then trimmed that away to nothing, and
+  // the job saved with no mandatory skills at all. Checked against what the field will
+  // actually produce rather than against the raw text, so a lone comma (",") and a trailing
+  // one ("Python,") are judged the same way the payload will be.
+  const requiredSkillsEmpty = splitList(requiredSkills).length === 0;
+  const coreSkillsEmpty = splitList(coreSkills).length === 0;
+  const secondarySkillsEmpty = splitList(secondarySkills).length === 0;
 
   // Campus fields
   const [isCampusDrive, setIsCampusDrive] = useState(defaultValues?.is_campus_drive ?? false);
@@ -297,10 +342,15 @@ export default function JobForm({
 
   async function handleSuggest() {
     if (!title.trim()) {
-      setError("Enter a job title first — the suggestion is built from it.");
+      // Under Title, because that is the field that needs attention — not under the
+      // button that was pressed, and not at the bottom of the form.
+      setFieldErrors((prev) => ({
+        ...prev,
+        title: "Enter a job title first — the suggestion is built from it.",
+      }));
       return;
     }
-    setError(null);
+    setSuggestError(null);
     setSuggesting(true);
     try {
       const result = await postJson<SuggestResponse>("/jobs/suggest", {
@@ -309,8 +359,9 @@ export default function JobForm({
       });
       setJdText(result.jd_text);
       setRequiredSkills(result.required_skills.join(", "));
+      setFieldErrors((prev) => ({ ...prev, jd_text: "", required_skills: "" }));
     } catch {
-      setError("Could not generate a suggestion right now — try again in a moment.");
+      setSuggestError("Could not generate a suggestion right now — try again in a moment.");
     } finally {
       setSuggesting(false);
     }
@@ -319,6 +370,39 @@ export default function JobForm({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    setSuggestError(null);
+
+    // Everything checkable without the API, gathered in one pass and attached to the field
+    // it belongs to. Checked here as well as by the API because the API's 422 names raw
+    // columns ("jd_text") and raw units (salary in rupees, not the LPA on screen) — so
+    // where the answer is already known, the request is simply never made.
+    const problems: Record<string, string> = {};
+    if (!title.trim()) {
+      // `required` on the input only asks whether the box is non-empty, and a space is
+      // non-empty — so a title of " " sailed past it and came back as a 422.
+      problems.title = "Enter a job title — spaces on their own aren't a title.";
+    }
+    if (!jdText.trim()) {
+      problems.jd_text =
+        "Paste a job description, or use Suggest with AI to draft one from the title.";
+    }
+    if (requiredSkillsEmpty) problems.required_skills = SKILLS_MESSAGE;
+    if (coreSkillsEmpty) problems.core_skills = SKILLS_MESSAGE;
+    if (secondarySkillsEmpty) problems.secondary_skills = SKILLS_MESSAGE;
+    if (salaryMaxZero) {
+      problems.salary_band_max =
+        "Maximum must be more than 0 LPA — a maximum of 0 knocks out every candidate who states an expected salary.";
+    } else if (salaryOrderInvalid) {
+      problems.salary_band_max = "Maximum must be at least the minimum.";
+    }
+
+    if (Object.keys(problems).length > 0) {
+      setFieldErrors(problems);
+      focusFirstError(problems);
+      return;
+    }
+
+    setFieldErrors({});
     setSubmitting(true);
     try {
       await onSubmit({
@@ -333,8 +417,8 @@ export default function JobForm({
         min_years_experience: minYears ? Number(minYears) : null,
         allowed_locations: splitList(allowedLocations),
         max_notice_period_days: maxNoticeDays ? Number(maxNoticeDays) : null,
-        salary_band_min: salaryMin ? Number(salaryMin) : null,
-        salary_band_max: salaryMax ? Number(salaryMax) : null,
+        salary_band_min: lpaToRupees(salaryMin),
+        salary_band_max: lpaToRupees(salaryMax),
         approve_threshold: approveThreshold,
         decline_threshold: declineThreshold,
         ...normalizeWeights(
@@ -352,7 +436,18 @@ export default function JobForm({
         require_desktop_probe: requireDesktopProbe,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save job");
+      // A 422 the local checks did not anticipate still lands on the right field rather
+      // than at the foot of the form. Whatever has no field — a whole-payload rule — and
+      // anything that is not a 422 at all keeps the form-level slot.
+      const { fields, general } = parseFieldErrors(err);
+      if (Object.keys(fields).length > 0) {
+        setFieldErrors(fields);
+        focusFirstError(fields);
+      }
+      if (general.length > 0) setError(general.join("\n"));
+      else if (Object.keys(fields).length === 0) {
+        setError(err instanceof Error ? err.message : "Failed to save job");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -360,14 +455,36 @@ export default function JobForm({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
-      <Field label="Title">
-        <input required value={title} onChange={(e) => setTitle(e.target.value)} className="input" />
+      <p className="text-xs text-zinc-500">
+        <span className="text-red-600" aria-hidden="true">
+          *
+        </span>{" "}
+        required. Every other field can be left exactly as it is.
+      </p>
+
+      <Field label="Title" required error={fieldErrors.title}>
+        <input
+          required
+          data-field="title"
+          value={title}
+          onChange={(e) => {
+            setTitle(e.target.value);
+            // Cleared as soon as it is being corrected, so the message does not sit there
+            // contradicting what is now in the box.
+            if (fieldErrors.title) setFieldErrors((p) => ({ ...p, title: "" }));
+          }}
+          aria-invalid={!!fieldErrors.title}
+          className={`input ${fieldErrors.title ? "border-red-500" : ""}`}
+        />
       </Field>
 
-      <Field label="Job description">
+      <Field label="Job description" required error={fieldErrors.jd_text}>
         <div className="flex items-center justify-between mb-1">
+          {/* "or leave blank" read as though the field were optional, directly under a
+            * label marked required — the two said opposite things. It is the textarea that
+            * can start empty, not the saved job. */}
           <span className="text-xs text-zinc-500">
-            Paste your own JD, or leave blank and let AI draft one from the title.
+            Paste your own JD, or use Suggest with AI to draft one from the title.
           </span>
           <button
             type="button"
@@ -378,12 +495,23 @@ export default function JobForm({
             {suggesting ? "Thinking…" : jdText.trim() ? "Improve with AI" : "Suggest with AI"}
           </button>
         </div>
+        {/* Beside the button that failed, not at the foot of the form. */}
+        {suggestError ? (
+          <p className="text-sm font-medium text-red-600 mb-1" role="alert">
+            {suggestError}
+          </p>
+        ) : null}
         <textarea
           required
+          data-field="jd_text"
           rows={6}
           value={jdText}
-          onChange={(e) => setJdText(e.target.value)}
-          className="input"
+          onChange={(e) => {
+            setJdText(e.target.value);
+            if (fieldErrors.jd_text) setFieldErrors((p) => ({ ...p, jd_text: "" }));
+          }}
+          aria-invalid={!!fieldErrors.jd_text}
+          className={`input ${fieldErrors.jd_text ? "border-red-500" : ""}`}
           placeholder="Paste the JD here — this is what candidates are scored against."
         />
       </Field>
@@ -392,28 +520,64 @@ export default function JobForm({
         <p className="text-xs font-semibold text-zinc-700 uppercase tracking-wide">
           Skill Relevancy & Categorization
         </p>
-        <Field label="Required Skills (primary list, comma-separated)">
+        <Field
+          label="Required Skills (primary list, comma-separated)"
+          required
+          error={skillsError("required_skills", requiredSkillsEmpty, requiredSkills)}
+        >
           <input
+            required
+            data-field="required_skills"
             value={requiredSkills}
-            onChange={(e) => setRequiredSkills(e.target.value)}
-            className="input bg-surface"
+            onChange={(e) => {
+              setRequiredSkills(e.target.value);
+              if (fieldErrors.required_skills) setFieldErrors((p) => ({ ...p, required_skills: "" }));
+            }}
+            aria-invalid={!!skillsError("required_skills", requiredSkillsEmpty, requiredSkills)}
+            className={`input bg-surface ${
+              skillsError("required_skills", requiredSkillsEmpty, requiredSkills) ? "border-red-500" : ""
+            }`}
             placeholder="Python, AWS, PostgreSQL"
           />
         </Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field label="Core / Mandatory Skills">
+          <Field
+            label="Core / Mandatory Skills"
+            required
+            error={skillsError("core_skills", coreSkillsEmpty, coreSkills)}
+          >
             <input
+              required
+              data-field="core_skills"
               value={coreSkills}
-              onChange={(e) => setCoreSkills(e.target.value)}
-              className="input bg-surface text-xs"
+              onChange={(e) => {
+                setCoreSkills(e.target.value);
+                if (fieldErrors.core_skills) setFieldErrors((p) => ({ ...p, core_skills: "" }));
+              }}
+              aria-invalid={!!skillsError("core_skills", coreSkillsEmpty, coreSkills)}
+              className={`input bg-surface text-xs ${
+                skillsError("core_skills", coreSkillsEmpty, coreSkills) ? "border-red-500" : ""
+              }`}
               placeholder="FastAPI, Docker, SQL"
             />
           </Field>
-          <Field label="Secondary / Good-to-have Skills">
+          <Field
+            label="Secondary / Good-to-have Skills"
+            required
+            error={skillsError("secondary_skills", secondarySkillsEmpty, secondarySkills)}
+          >
             <input
+              required
+              data-field="secondary_skills"
               value={secondarySkills}
-              onChange={(e) => setSecondarySkills(e.target.value)}
-              className="input bg-surface text-xs"
+              onChange={(e) => {
+                setSecondarySkills(e.target.value);
+                if (fieldErrors.secondary_skills) setFieldErrors((p) => ({ ...p, secondary_skills: "" }));
+              }}
+              aria-invalid={!!skillsError("secondary_skills", secondarySkillsEmpty, secondarySkills)}
+              className={`input bg-surface text-xs ${
+                skillsError("secondary_skills", secondarySkillsEmpty, secondarySkills) ? "border-red-500" : ""
+              }`}
               placeholder="Redis, Kubernetes, GraphQL"
             />
           </Field>
@@ -429,8 +593,13 @@ export default function JobForm({
       </div>
 
       <div className="grid grid-cols-2 gap-4">
-        <Field label="Level">
-          <select value={level} onChange={(e) => setLevel(e.target.value as JobLevel)} className="input">
+        <Field label="Level" required>
+          <select
+            required
+            value={level}
+            onChange={(e) => setLevel(e.target.value as JobLevel)}
+            className="input"
+          >
             <option value="experienced">Experienced</option>
             <option value="fresher">Fresher / entry-level</option>
           </select>
@@ -438,8 +607,9 @@ export default function JobForm({
             Freshers are scored on education, projects and internships instead of work history.
           </p>
         </Field>
-        <Field label="Work mode">
+        <Field label="Work mode" required>
           <select
+            required
             value={workMode}
             onChange={(e) => setWorkMode(e.target.value as WorkMode)}
             className="input"
@@ -455,15 +625,26 @@ export default function JobForm({
       </div>
 
       <div className="grid grid-cols-2 gap-4">
-        <Field label="Min years experience (eligibility requirement)">
+        <Field label="Min years experience (eligibility requirement)" required>
           <input
+            required
             type="number"
             min={0}
+            // Without a step, a number input steps by 1 and the browser rejects anything
+            // between — "Please enter a valid value. The two nearest valid values are 1
+            // and 2." Half-years are ordinary in hiring, and the candidate's own
+            // experience is measured to one decimal, so the threshold has to be able to
+            // meet it. Matches the salary inputs, which already take decimals.
+            step="any"
             value={minYears}
             onChange={(e) => setMinYears(e.target.value)}
             className="input"
-            placeholder="Leave blank to skip"
+            data-field="min_years_experience"
+            placeholder="0 if there is no minimum"
           />
+          <p className="text-xs text-zinc-500 mt-1">
+            Decimals welcome — 1.5 means a year and six months.
+          </p>
         </Field>
         <Field label="Allowed locations (eligibility requirement)">
           <input
@@ -473,36 +654,71 @@ export default function JobForm({
             placeholder="Bangalore, Chennai"
           />
         </Field>
-        <Field label="Max notice period, days (eligibility requirement)">
+        <Field label="Max notice period, days (eligibility requirement)" required>
           <input
+            required
             type="number"
             min={0}
             value={maxNoticeDays}
             onChange={(e) => setMaxNoticeDays(e.target.value)}
             className="input"
-            placeholder="Leave blank to skip"
+            data-field="max_notice_period_days"
+            placeholder="e.g. 90"
           />
         </Field>
-        <Field label="Salary band (eligibility requirement on max)">
-          <div className="flex gap-2">
+        <Field label="Salary band in LPA (eligibility requirement on max)" required>
+          <div className="flex items-center gap-2">
+            {/* step="any" rather than a fixed step: with step="0.1" the browser rejects
+              * 5.55 outright, and the whole point here is that any decimal is accepted. */}
             <input
+              required
               type="number"
               min={0}
+              step="any"
               value={salaryMin}
               onChange={(e) => setSalaryMin(e.target.value)}
-              className="input"
-              placeholder="Min"
+              aria-invalid={salaryBandInvalid}
+              className={`input ${salaryBandInvalid ? "border-red-500" : ""}`}
+              placeholder="Min, e.g. 5"
             />
+            <span className="shrink-0 text-xs text-zinc-500">to</span>
             <input
+              required
               type="number"
               min={0}
+              step="any"
               value={salaryMax}
-              onChange={(e) => setSalaryMax(e.target.value)}
-              className="input"
-              placeholder="Max"
+              data-field="salary_band_max"
+              onChange={(e) => {
+                setSalaryMax(e.target.value);
+                if (fieldErrors.salary_band_max) setFieldErrors((p) => ({ ...p, salary_band_max: "" }));
+              }}
+              aria-invalid={salaryBandInvalid}
+              className={`input ${salaryBandInvalid ? "border-red-500" : ""}`}
+              placeholder="Max, e.g. 10.5"
             />
+            <span className="shrink-0 text-xs font-medium text-zinc-600">LPA</span>
           </div>
+          {/* role="alert" so a screen reader announces it when it appears, rather than
+            * leaving the mistake visible only to someone looking at that part of the page. */}
+          {salaryMaxZero ? (
+            <p className="text-sm font-medium text-red-600 mt-1" role="alert">
+              Maximum must be more than 0 LPA — a maximum of 0 knocks out every candidate who
+              states an expected salary.
+            </p>
+          ) : salaryOrderInvalid ? (
+            <p className="text-sm font-medium text-red-600 mt-1" role="alert">
+              Maximum must be at least the minimum — {salaryMin} LPA down to {salaryMax} LPA is
+              the wrong way round.
+            </p>
+          ) : fieldErrors.salary_band_max || fieldErrors.salary_band_min ? (
+            // Whatever the API objected to that the two live checks above did not predict.
+            <p className="text-sm font-medium text-red-600 mt-1" role="alert">
+              {fieldErrors.salary_band_max || fieldErrors.salary_band_min}
+            </p>
+          ) : null}
           <p className="text-xs text-zinc-500 mt-1">
+            Lakhs per annum, decimals welcome — 5.5 to 11.3 means ₹5,50,000 to ₹11,30,000.
             Candidates whose expected salary is above the max are knocked out.
           </p>
         </Field>
@@ -669,7 +885,14 @@ export default function JobForm({
         )}
       </Field>
 
-      {error && <p className="text-sm text-red-600">{error}</p>}
+      {/* Only ever reached by problems with nowhere better to go — a request that failed
+        * outright, or an API rule about the payload as a whole. Everything that belongs to
+        * a field is now rendered under that field. */}
+      {error && (
+        <p className="text-sm font-medium text-red-600 whitespace-pre-line" role="alert">
+          {error}
+        </p>
+      )}
 
       <div className="flex items-center gap-3">
         <button type="submit" disabled={submitting} className="btn-primary">
@@ -685,6 +908,40 @@ export default function JobForm({
   );
 }
 
+const SKILLS_MESSAGE = "Enter at least one skill — spaces or commas on their own aren't a skill.";
+
+/** Order the fields appear in, so "the first problem" means the topmost one on screen
+ * rather than whichever key happened to come first out of an object. */
+const FIELD_ORDER = [
+  "title",
+  "jd_text",
+  "required_skills",
+  "core_skills",
+  "secondary_skills",
+  "min_years_experience",
+  "max_notice_period_days",
+  "salary_band_min",
+  "salary_band_max",
+];
+
+/**
+ * Scrolls the first field with a problem into view and focuses it.
+ *
+ * This form is several screens tall, so marking a field in red is only half an answer —
+ * the one that needs attention is routinely above or below the fold at the moment the
+ * submit button is pressed, which is how the original "nothing happened" feeling arises.
+ */
+function focusFirstError(problems: Record<string, string>) {
+  const present = FIELD_ORDER.filter((name) => problems[name]);
+  const first = present[0] ?? Object.keys(problems)[0];
+  if (!first || typeof document === "undefined") return;
+  const el = document.querySelector<HTMLElement>(`[data-field="${first}"]`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  // focus() after the scroll so the browser does not jump instantly and then animate.
+  window.setTimeout(() => el.focus({ preventScroll: true }), 300);
+}
+
 function splitList(value: string): string[] {
   return value
     .split(",")
@@ -692,11 +949,50 @@ function splitList(value: string): string[] {
     .filter(Boolean);
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function Field({
+  label,
+  required,
+  error,
+  children,
+}: {
+  label: string;
+  /** Shown in red directly beneath the field. Validation messages used to collect at the
+   * bottom of the form, which on a form this long meant the explanation was off screen
+   * from the box it was about — and arrived naming raw API columns ("jd_text") rather
+   * than the label above the field. */
+  error?: string | null;
+  /** Marks a field the form will not submit without — only title and job description,
+   * which are the two the API rejects when blank (schemas/job.py). Everything else
+   * defaults to an explicit "(Optional)" rather than to no marker at all: an unmarked
+   * field reads as "nobody said", which is the ambiguity this is here to remove. */
+  required?: boolean;
+  children: React.ReactNode;
+}) {
   return (
     <label className="block">
-      <span className="block text-sm font-medium mb-1">{label}</span>
+      <span className="block text-sm font-medium mb-1">
+        {label}
+        {required ? (
+          <>
+            {/* The asterisk is decorative: colour and a glyph carry no meaning to a
+              * screen reader, so the word itself is announced instead. */}
+            <span className="text-red-600 ml-0.5" aria-hidden="true">
+              *
+            </span>
+            <span className="sr-only"> (required)</span>
+          </>
+        ) : (
+          <span className="ml-1 text-xs font-normal text-zinc-500">(Optional)</span>
+        )}
+      </span>
       {children}
+      {error ? (
+        // role="alert" so it is announced when it appears, rather than being something
+        // only a sighted user scrolling past the field would ever discover.
+        <p className="text-sm font-medium text-red-600 mt-1" role="alert">
+          {error}
+        </p>
+      ) : null}
     </label>
   );
 }

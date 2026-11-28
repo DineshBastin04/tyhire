@@ -13,7 +13,7 @@ class JobCreate(BaseModel):
     level: JobLevel = JobLevel.experienced
     work_mode: WorkMode = WorkMode.onsite
 
-    min_years_experience: Optional[int] = Field(default=None, ge=0)
+    min_years_experience: Optional[float] = Field(default=None, ge=0)
     allowed_locations: list[str] = []
     max_notice_period_days: Optional[int] = Field(default=None, ge=0)
     salary_band_min: Optional[int] = Field(default=None, ge=0)
@@ -48,6 +48,46 @@ class JobCreate(BaseModel):
             raise ValueError("must not be empty or whitespace-only")
         return stripped
 
+    # Same rule as _reject_blank above, for the lists the form marks mandatory. A browser's
+    # `required` attribute is satisfied by a single space, and the form splits on commas and
+    # drops the empties — so " " passed validation on the way out and arrived here as [],
+    # and a job was created whose "mandatory" skills were silently nothing. Everything
+    # downstream then scored candidates against an empty required-skills list.
+    @field_validator("required_skills", "core_skills", "secondary_skills")
+    @classmethod
+    def _require_at_least_one_skill(cls, v: list[str]) -> list[str]:
+        cleaned = [s.strip() for s in v if s and s.strip()]
+        if not cleaned:
+            raise ValueError("Enter at least one skill — spaces or commas alone are not a skill")
+        return cleaned
+
+    # The optional lists get the same tidy-up without the emptiness check: blank entries are
+    # noise from a trailing comma, and they would otherwise be stored and later compared
+    # against resume text as if someone had asked for a skill called "".
+    @field_validator("irrelevant_skills", "allowed_locations", "campus_allowed_branches")
+    @classmethod
+    def _drop_blank_entries(cls, v: list[str]) -> list[str]:
+        return [s.strip() for s in v if s and s.strip()]
+
+    # A maximum of zero is not an empty band, it is a band of nothing — and it is the one
+    # value that silently reverses what the field does. knockout.check_knockout declines
+    # any candidate whose expected salary is above salary_band_max, so a max of 0 declines
+    # everyone who states a salary at all, with the rejection reason pointing at a budget
+    # of ₹0. `ge=0` on the column allows it and the min<=max rule below is satisfied by
+    # 0<=0, so "0 to 0" passed every check there was.
+    #
+    # Only checked when a value is given: leaving the band unset is a real choice and means
+    # no salary knockout at all, which is a different thing from setting the ceiling to 0.
+    @field_validator("salary_band_max")
+    @classmethod
+    def _max_salary_positive(cls, v: Optional[int]) -> Optional[int]:
+        if v is not None and v <= 0:
+            raise ValueError(
+                "Maximum salary must be greater than 0 — a maximum of 0 declines every "
+                "candidate who states an expected salary"
+            )
+        return v
+
     @model_validator(mode="after")
     def _salary_band_ordered(self) -> "JobCreate":
         if (
@@ -55,7 +95,7 @@ class JobCreate(BaseModel):
             and self.salary_band_max is not None
             and self.salary_band_min > self.salary_band_max
         ):
-            raise ValueError("salary_band_min must not exceed salary_band_max")
+            raise ValueError("Minimum salary must not be greater than the maximum")
         return self
 
     @model_validator(mode="after")
@@ -86,6 +126,28 @@ class JobOut(JobCreate):
     archived: bool = False
     archived_reason: Optional[str] = None
 
+    # Overrides the inherited check so reading is never gated on it.
+    #
+    # JobOut extends JobCreate for the field list, which means it inherits its validators
+    # too — and jobs saved before those validators existed are already sitting in the
+    # database with empty skill lists (the job in TYH-022 is one). Enforcing an input rule
+    # on the way out would turn those rows into a 500 on the Jobs page: the bad job would
+    # become unreadable and so unfixable, since Edit job has to load it first. Validation
+    # belongs on the way in, which is where JobCreate and JobUpdate still do it.
+    @field_validator("required_skills", "core_skills", "secondary_skills")
+    @classmethod
+    def _require_at_least_one_skill(cls, v: list[str]) -> list[str]:
+        return v
+
+    # Same reasoning, same reason: jobs saved with a 0 maximum before the rule existed are
+    # already in the database (TYH-024 is a screenshot of one). Refusing to serialize them
+    # would take the Jobs page down and make the bad job unreachable — including from Edit
+    # job, which is where it gets corrected.
+    @field_validator("salary_band_max")
+    @classmethod
+    def _max_salary_positive(cls, v: Optional[int]) -> Optional[int]:
+        return v
+
     class Config:
         from_attributes = True
 
@@ -97,7 +159,7 @@ class JobUpdate(BaseModel):
     level: Optional[JobLevel] = None
     work_mode: Optional[WorkMode] = None
 
-    min_years_experience: Optional[int] = Field(default=None, ge=0)
+    min_years_experience: Optional[float] = Field(default=None, ge=0)
     allowed_locations: Optional[list[str]] = None
     max_notice_period_days: Optional[int] = Field(default=None, ge=0)
     salary_band_min: Optional[int] = Field(default=None, ge=0)
@@ -138,9 +200,49 @@ class JobUpdate(BaseModel):
             raise ValueError("must not be empty or whitespace-only")
         return stripped
 
+    # Single-field, so unlike the min<=max ordering above this one can be judged here
+    # without merging against the stored job.
+    @field_validator("salary_band_max")
+    @classmethod
+    def _max_salary_positive(cls, v: Optional[int]) -> Optional[int]:
+        if v is not None and v <= 0:
+            raise ValueError(
+                "Maximum salary must be greater than 0 — a maximum of 0 declines every "
+                "candidate who states an expected salary"
+            )
+        return v
+
+    # Only when the field is actually being changed: None means "leave as it was", and an
+    # edit that never touches the skills must not be rejected for them. Sent explicitly,
+    # though, it has to clear the same bar as creating the job — otherwise Edit job is a
+    # way back into exactly the state this prevents.
+    @field_validator("required_skills", "core_skills", "secondary_skills")
+    @classmethod
+    def _require_at_least_one_skill(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return v
+        cleaned = [s.strip() for s in v if s and s.strip()]
+        if not cleaned:
+            raise ValueError("Enter at least one skill — spaces or commas alone are not a skill")
+        return cleaned
+
+    @field_validator("irrelevant_skills", "allowed_locations", "campus_allowed_branches")
+    @classmethod
+    def _drop_blank_entries(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return v
+        return [s.strip() for s in v if s and s.strip()]
+
 
 class JobArchiveRequest(BaseModel):
     reason: str
+
+
+class JobDeleteRequest(BaseModel):
+    # Optional: a job that is already archived carries an archive reason of its own, and
+    # the delete is confirmed in the UI either way. Only used when the delete has to
+    # archive the job on the caller's behalf first.
+    reason: Optional[str] = None
 
 
 class JobSuggestRequest(BaseModel):

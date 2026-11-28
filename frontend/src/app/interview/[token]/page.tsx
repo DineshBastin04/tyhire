@@ -4,8 +4,12 @@ import { useParams } from "next/navigation";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { ApiError, BASE_URL, getJson, postForm, postJson } from "@/lib/api";
 import WebRTCRoom, { type WebRTCApi } from "@/components/WebRTCRoom";
+import DeviceSetupDialog, {
+  DEFAULT_DEVICE_PREFS,
+  type DevicePrefs,
+} from "@/components/DeviceSetupDialog";
 import { createFaceSignalDetector } from "@/lib/faceDetection";
-import { detectAiExtensionArtifacts } from "@/lib/extensionDetection";
+import { detectAiExtensionArtifacts, detectProctoringTamper } from "@/lib/extensionDetection";
 import {
   exitFullscreen,
   isFullscreenActive,
@@ -13,6 +17,7 @@ import {
   requestFullscreen,
 } from "@/lib/fullscreen";
 import { useLiveSpeech } from "@/lib/useLiveSpeech";
+import { useRealtimeTranscribe } from "@/lib/useRealtimeTranscribe";
 import type { InterviewSession, SignalType } from "@/lib/types";
 
 type Stage =
@@ -20,7 +25,6 @@ type Stage =
   | "error"
   | "consent"
   | "identity"
-  | "screenshare"
   | "starting"
   | "ready"
   | "interview"
@@ -54,15 +58,10 @@ export default function InterviewJoinPage() {
   const [session, setSession] = useState<InterviewSession | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [finishHadError, setFinishHadError] = useState(false);
-  const screenStreamRef = useRef<MediaStream | null>(null);
-  // The screen-share track itself lives in state, not read off screenStreamRef during
-  // render below (WebRTCRoom's extraVideoTrack prop) — reading a ref's .current during
-  // render is unsound (react-hooks/refs): render isn't guaranteed to observe a consistent
-  // value, e.g. under Strict Mode's double-invoke or any future concurrent rendering.
-  // screenStreamRef itself stays a ref because its other use (finish()'s stop-tracks
-  // call, InterviewRecorder below) is a real imperative access in an event handler, not a
-  // render read.
-  const [screenTrack, setScreenTrack] = useState<MediaStreamTrack | null>(null);
+  // Chosen on the pre-join dialog and fixed for the rest of the call. Held here rather than
+  // inside JoinGate because JoinGate unmounts the moment the stage flips to "interview" —
+  // and one of these is a live screen-share track that has to outlive it.
+  const [devicePrefs, setDevicePrefs] = useState<DevicePrefs>(DEFAULT_DEVICE_PREFS);
   const startRef = useRef<number>(Date.now());
 
   useEffect(() => {
@@ -83,27 +82,18 @@ export default function InterviewJoinPage() {
   if (stage === "consent")
     return <ConsentScreen onAccept={() => setStage("identity")} />;
   if (stage === "identity")
-    return <IdentityCheck session={session} onDone={() => setStage("screenshare")} />;
-  if (stage === "screenshare")
-    return (
-      <ScreenShareGate
-        session={session}
-        screenStreamRef={screenStreamRef}
-        onScreenTrack={setScreenTrack}
-        startRef={startRef}
-        onDone={() => setStage("starting")}
-      />
-    );
+    return <IdentityCheck session={session} onDone={() => setStage("starting")} />;
   if (stage === "starting")
     return <StartGate session={session} onReady={() => setStage("ready")} />;
   if (stage === "ready")
     return (
       <JoinGate
-        onJoin={() => {
+        onJoin={(prefs) => {
           // The interview clock starts here, at the actual join click, not when /start
           // succeeded above — otherwise time spent reading this screen before joining
           // would wrongly count against every signal's session_offset_ms below.
           startRef.current = Date.now();
+          setDevicePrefs(prefs);
           setStage("interview");
         }}
       />
@@ -112,8 +102,7 @@ export default function InterviewJoinPage() {
     return (
       <InterviewRecorder
         session={session}
-        screenStreamRef={screenStreamRef}
-        screenTrack={screenTrack}
+        devicePrefs={devicePrefs}
         startRef={startRef}
         onDone={(hadError) => {
           setFinishHadError(hadError);
@@ -125,20 +114,10 @@ export default function InterviewJoinPage() {
 }
 
 function CompletedScreen({ hadError }: { hadError: boolean }) {
-  const [closeFailed, setCloseFailed] = useState(false);
-
-  function handleClose() {
-    // Best-effort — script-initiated tab close only works for tabs opened by script, which
-    // this one wasn't (it's a normal navigated-to link), so most browsers silently ignore
-    // this with no error and no event to detect it by. If we're still here a moment
-    // later, it clearly didn't work — fall back to telling the candidate to close the tab
-    // themselves instead of leaving an unresponsive button with no explanation. The
-    // teardown that actually matters (camera/mic/screen-share) already happened before
-    // this screen ever rendered, in InterviewRecorder.finish().
-    window.close();
-    setTimeout(() => setCloseFailed(true), 300);
-  }
-
+  // No "Close" button here: a tab opened from a pasted interview link is not script-closable,
+  // so window.close() is silently refused by the browser (TYH-019). Rather than offer a button
+  // that can't keep its promise, we just tell the candidate they're free to close the tab. The
+  // teardown that matters (camera/mic/screen-share) already happened in InterviewRecorder.finish().
   return (
     <Centered>
       <div className="space-y-3">
@@ -150,16 +129,9 @@ function CompletedScreen({ hadError }: { hadError: boolean }) {
             : "Thanks — your interview has been submitted for review. Your camera, " +
               "microphone, and screen sharing have been turned off."}
         </p>
-        {closeFailed ? (
-          <p className="text-sm text-zinc-500">
-            This tab can&apos;t be closed automatically — go ahead and close it yourself
-            (or just navigate away). Everything has already been submitted.
-          </p>
-        ) : (
-          <button onClick={handleClose} className="btn-outline">
-            Close
-          </button>
-        )}
+        <p className="text-sm text-zinc-500">
+          You can safely close this tab now — everything has already been submitted.
+        </p>
       </div>
     </Centered>
   );
@@ -201,6 +173,42 @@ function ConsentScreen({ onAccept }: { onAccept: () => void }) {
   );
 }
 
+// Voice-sample loudness gates (TYH-018). RMS is 0..1; pure silence / a muted mic sits near 0,
+// normal speech is ~0.05-0.2. The floor only rejects genuine silence so noisy real-world rooms
+// still pass; the hint flags a faint-but-usable sample without blocking submission.
+const VOICE_SILENCE_FLOOR = 0.005;
+const VOICE_QUIET_HINT = 0.02;
+
+/**
+ * Returns the RMS loudness (0..1) of an audio blob, or -1 if it can't be decoded. Decodes by
+ * content, so the blob's declared MIME type doesn't matter. Used to tell a real recording from
+ * a silent/empty one — MediaRecorder happily produces a non-empty container with no audio when
+ * the mic is muted or unavailable, which is exactly the "recorded successfully but nothing there"
+ * case this guards against.
+ */
+async function audioLoudnessRms(blob: Blob): Promise<number> {
+  try {
+    const buf = await blob.arrayBuffer();
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return -1;
+    const ctx = new Ctx();
+    try {
+      const audio = await ctx.decodeAudioData(buf);
+      const data = audio.getChannelData(0);
+      if (!data.length) return 0;
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+      return Math.sqrt(sum / data.length);
+    } finally {
+      ctx.close();
+    }
+  } catch {
+    return -1;
+  }
+}
+
 function IdentityCheck({
   session,
   onDone,
@@ -222,12 +230,36 @@ function IdentityCheck({
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   useEffect(() => {
+    // The stream has to be released when this step is done. Without the cleanup below it
+    // stayed open for the rest of the session, so by the time the interview itself asked
+    // for the camera the device was still held by this screen — and on hardware that only
+    // allows one capture at a time that surfaces as NotReadableError, i.e. a black video
+    // on both sides of the call with nothing explaining why.
+    //
+    // `cancelled` covers the case where the component unmounts (or Strict Mode re-runs the
+    // effect) while getUserMedia is still resolving: the stream arrives after teardown and
+    // would otherwise never be stopped by anyone.
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+
     navigator.mediaDevices
       .getUserMedia({ video: true })
-      .then((stream) => {
-        if (videoRef.current) videoRef.current.srcObject = stream;
+      .then((s) => {
+        stream = s;
+        if (cancelled) {
+          s.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        if (videoRef.current) videoRef.current.srcObject = s;
       })
-      .catch((err) => setCameraError(cameraErrorMessage(err)));
+      .catch((err) => {
+        if (!cancelled) setCameraError(cameraErrorMessage(err));
+      });
+
+    return () => {
+      cancelled = true;
+      stream?.getTracks().forEach((t) => t.stop());
+    };
   }, []);
 
   function grabFrame(): { blob: Promise<Blob | null>; canvas: HTMLCanvasElement } {
@@ -264,6 +296,7 @@ function IdentityCheck({
 
   async function recordVoiceSnippet() {
     setRecordingVoice(true);
+    setVoiceBlob(null); // clear any previous sample until this one is validated
     setVoiceStatus("Recording for 5 seconds... Speak now!");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -272,17 +305,32 @@ function IdentityCheck({
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
       };
-      recorder.onstop = () => {
-        const audioBlob = new Blob(chunks, { type: "audio/wav" });
-        setVoiceBlob(audioBlob);
-        setVoiceStatus("Voice sample recorded successfully!");
+      recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        const audioBlob = new Blob(chunks, { type: "audio/wav" });
+        const rms = await audioLoudnessRms(audioBlob);
+
+        // Reject a silent/empty capture (the TYH-018 bug) — but only genuine silence, so a
+        // noisy room still passes. If we couldn't decode it, fall back to a size sanity check.
+        const silent =
+          rms >= 0 ? rms < VOICE_SILENCE_FLOOR : audioBlob.size < 2000;
+        if (silent) {
+          setVoiceBlob(null);
+          setVoiceStatus(
+            "We couldn't hear anything — please record again and read the sentence aloud."
+          );
+        } else {
+          setVoiceBlob(audioBlob);
+          if (rms >= 0 && rms < VOICE_QUIET_HINT) {
+            setVoiceStatus("Recorded — but it sounds faint. You can re-record in a quieter spot if you like.");
+          } else {
+            setVoiceStatus("Voice sample recorded successfully!");
+          }
+        }
+        setRecordingVoice(false);
       };
       recorder.start();
-      setTimeout(() => {
-        recorder.stop();
-        setRecordingVoice(false);
-      }, 5000);
+      setTimeout(() => recorder.stop(), 5000);
     } catch {
       setVoiceStatus("Microphone access is required to record voice sample.");
       setRecordingVoice(false);
@@ -290,7 +338,15 @@ function IdentityCheck({
   }
 
   async function submit() {
-    if (!idFile || !selfieBlob || !voiceBlob) return;
+    // Validate every field rather than silently no-op'ing (TYH-018): a candidate must have
+    // uploaded an ID, passed the liveness capture (real motion), and recorded an audible voice
+    // sample. voiceBlob is only set once the recording cleared the silence check above.
+    if (!idFile || !selfieBlob || !livenessPassed || !voiceBlob) {
+      setSubmitError(
+        "Please complete every step first: upload your government ID, run the liveness capture until motion is detected, and record an audible voice sample."
+      );
+      return;
+    }
     setChecking(true);
     setSubmitError(null);
     try {
@@ -356,8 +412,19 @@ function IdentityCheck({
           <label className="block text-sm font-medium mb-1">
             Voice Verification: Read this sentence aloud:
           </label>
+          {/* Built as one string rather than as JSX text around an expression.
+            *
+            * Written the obvious way — `is {session.candidate_name} and I am` — this read
+            * "...Candidateand I am...". The space is present in the source, but Turbopack
+            * strips the leading whitespace of a text node that follows an expression
+            * container, so the three children compile to "My name is ", the name, and
+            * "and I am ready...". (Babel keeps it, which is why the pattern looks safe.)
+            * A template literal has no JSX whitespace semantics to lose.
+            *
+            * Trimmed because the name comes from a parsed resume and arrives with whatever
+            * spacing the PDF had, which would otherwise show up as a gap mid-sentence. */}
           <p className="bg-zinc-50 border border-zinc-200 rounded p-2 text-sm italic font-medium">
-            &ldquo;My name is {session.candidate_name} and I am ready to start my interview.&rdquo;
+            {`“My name is ${(session.candidate_name ?? "").trim()} and I am ready to start my interview.”`}
           </p>
           <div className="flex items-center gap-2">
             <button
@@ -376,7 +443,7 @@ function IdentityCheck({
 
         <button
           onClick={submit}
-          disabled={!idFile || !selfieBlob || !voiceBlob || checking}
+          disabled={!idFile || !selfieBlob || !livenessPassed || !voiceBlob || checking}
           className="btn-primary"
         >
           {checking ? "Verifying…" : "Continue"}
@@ -440,84 +507,6 @@ function sendSignal(session: InterviewSession, signal_type: SignalType, session_
   postJson(`/interviews/${session.id}/signals`, [{ signal_type, session_offset_ms, meta }], tokenHeader(session)).catch(() => {
     // Best-effort — a dropped one-off signal isn't worth retry/queue complexity here.
   });
-}
-
-function ScreenShareGate({
-  session,
-  screenStreamRef,
-  onScreenTrack,
-  startRef,
-  onDone,
-}: {
-  session: InterviewSession;
-  screenStreamRef: RefObject<MediaStream | null>;
-  onScreenTrack: (track: MediaStreamTrack) => void;
-  startRef: RefObject<number>;
-  onDone: () => void;
-}) {
-  const [error, setError] = useState<string | null>(null);
-  const [requesting, setRequesting] = useState(false);
-
-  async function requestShare() {
-    setRequesting(true);
-    setError(null);
-
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-        throw new Error("Screen sharing is not supported in this browser. Please use Chrome, Edge, or Firefox.");
-      }
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-      screenStreamRef.current = stream;
-      const track = stream.getVideoTracks()[0];
-      if (!track) throw new Error("No video track found in screen share stream.");
-      onScreenTrack(track);
-      const settings = track.getSettings() as MediaTrackSettings & { displaySurface?: string };
-
-      if (settings.displaySurface && settings.displaySurface !== "monitor") {
-        sendSignal(session, "screen_share_partial", 0, { displaySurface: settings.displaySurface });
-      }
-
-      track.onended = () => {
-        sendSignal(session, "screen_share_stopped", Date.now() - startRef.current);
-      };
-
-      onDone();
-    } catch (err: unknown) {
-      console.warn("Screen share request error:", err);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        err instanceof DOMException &&
-        (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")
-      ) {
-        setError(
-          "Screen sharing was cancelled or blocked. Please click the button below and select a screen/window to continue."
-        );
-      } else if (err instanceof DOMException && err.name === "AbortError") {
-        setError("Screen sharing selection was dismissed. Please try again.");
-      } else {
-        setError(msg || "Couldn't start screen sharing. Please try again.");
-      }
-    } finally {
-      setRequesting(false);
-    }
-  }
-
-  return (
-    <div className="flex flex-1 items-center justify-center px-6 py-8">
-      <div className="max-w-md w-full space-y-4 text-center">
-        <h1 className="text-lg font-semibold">Share your screen</h1>
-        <p className="text-sm text-zinc-600">
-          Before continuing, please share your screen. Sharing your entire screen is
-          preferred — if you share only a single tab or window instead, that&apos;s noted for
-          the reviewer, not blocked.
-        </p>
-        {error && <p className="text-sm text-red-600">{error}</p>}
-        <button onClick={requestShare} disabled={requesting} className="btn-primary">
-          {requesting ? "Waiting for permission…" : "Share your screen"}
-        </button>
-      </div>
-    </div>
-  );
 }
 
 function StartGate({ session, onReady }: { session: InterviewSession; onReady: () => void }) {
@@ -621,45 +610,54 @@ function StartGate({ session, onReady }: { session: InterviewSession; onReady: (
   return <Centered>Checking…</Centered>;
 }
 
-function JoinGate({ onJoin }: { onJoin: () => void }) {
+function JoinGate({ onJoin }: { onJoin: (prefs: DevicePrefs) => void }) {
+  const [setupOpen, setSetupOpen] = useState(false);
+
   return (
-    <Centered>
-      <div className="space-y-4">
-        <h1 className="text-lg font-semibold">Ready to begin</h1>
-        <p className="text-sm text-zinc-600">
-          Clicking below turns on your camera and microphone and connects you to the
-          interviewer — nothing starts before that. Make sure you&apos;re somewhere quiet
-          and well-lit first.
-        </p>
-        <button
-          onClick={() => {
-            // Fired synchronously in this click, same reasoning as ScreenShareGate — this
-            // is the second of two independent attempts, not a fallback for the first: if
-            // the candidate declined/never reached screen-share fullscreen for whatever
-            // reason, the interview itself still shouldn't be the one place fullscreen was
-            // never even tried.
+    <>
+      <Centered>
+        <div className="space-y-4">
+          <h1 className="text-lg font-semibold">Ready to begin</h1>
+          <p className="text-sm text-zinc-600">
+            Next you&apos;ll check your camera and microphone and choose what to turn on.
+            Nothing is sent to the interviewer until you join from that dialog. Make sure
+            you&apos;re somewhere quiet and well-lit first.
+          </p>
+          <button onClick={() => setSetupOpen(true)} className="btn-primary">
+            Check devices &amp; join
+          </button>
+        </div>
+      </Centered>
+
+      {setupOpen && (
+        <DeviceSetupDialog
+          title="Before you join"
+          description="Check how you look and sound, and choose what to turn on. You can change any of this during the interview."
+          joinLabel="Join Meet"
+          allowScreenShare
+          notice="This interview is recorded for review. Turning your camera off here stops video being recorded or sent to the interviewer — they will be able to see that it is off."
+          onCancel={() => setSetupOpen(false)}
+          onJoin={(prefs) => {
+            // Fired synchronously inside the click, because requestFullscreen only works
+            // from a user gesture — which this still is, now that the dialog's Join button
+            // is the gesture rather than the one on the screen behind it.
             requestFullscreen().catch(() => {});
-            onJoin();
+            onJoin(prefs);
           }}
-          className="btn-primary"
-        >
-          Join Meet
-        </button>
-      </div>
-    </Centered>
+        />
+      )}
+    </>
   );
 }
 
 function InterviewRecorder({
   session,
-  screenStreamRef,
-  screenTrack,
+  devicePrefs,
   startRef,
   onDone,
 }: {
   session: InterviewSession;
-  screenStreamRef: RefObject<MediaStream | null>;
-  screenTrack: MediaStreamTrack | null;
+  devicePrefs: DevicePrefs;
   startRef: RefObject<number>;
   onDone: (hadError: boolean) => void;
 }) {
@@ -667,63 +665,177 @@ function InterviewRecorder({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const webrtcApiRef = useRef<WebRTCApi | null>(null);
-  const pendingSignals = useRef<{ signal_type: SignalType; session_offset_ms: number }[]>([]);
+  const pendingSignals = useRef<
+    { signal_type: SignalType; session_offset_ms: number; meta?: Record<string, unknown> }[]
+  >([]);
   const [finishing, setFinishing] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [recordingStarted, setRecordingStarted] = useState(false);
-  const [micMuted, setMicMuted] = useState(false);
-  const [cameraOff, setCameraOff] = useState(false);
+  // Seeded from the pre-join dialog so the buttons below already read "Unmute mic" /
+  // "Turn camera on" when the candidate chose to join with them off, instead of offering to
+  // turn off something that is already off.
+  const [micMuted, setMicMuted] = useState(!devicePrefs.micEnabled);
+  const [cameraOff, setCameraOff] = useState(!devicePrefs.cameraEnabled);
+  // Mirrors cameraOff for the face-detection interval, whose closure is created once and
+  // would otherwise keep reading the camera state as it was at mount.
+  const cameraOffRef = useRef(!devicePrefs.cameraEnabled);
   const [muteRequested, setMuteRequested] = useState(false);
+  const [isFullscreenOn, setIsFullscreenOn] = useState(false);
+  const [proctoringWarning, setProctoringWarning] = useState<string | null>(null);
+  // Screen sharing is opt-in: from the pre-join dialog, from the button below, or by
+  // accepting the interviewer's ask. The stream is owned by this component.
+  const screenStreamRef = useRef<MediaStream | null>(null);
   const [currentScreenTrack, setCurrentScreenTrack] = useState<MediaStreamTrack | null>(
-    screenTrack || screenStreamRef.current?.getVideoTracks()[0] || null
+    devicePrefs.screenTrack
   );
+  const [screenShareRequested, setScreenShareRequested] = useState(false);
+  const [screenShareError, setScreenShareError] = useState<string | null>(null);
+  // Whether a share ever happened, for the single end-of-interview signal. A ref, not
+  // state: it is only read in finish(), and must survive the share being stopped again.
+  const everSharedRef = useRef(devicePrefs.screenTrack !== null);
 
+  // Takes ownership of a share that was started in the pre-join dialog, and records the
+  // same facts the in-call path records — so a share begun before joining is
+  // indistinguishable from one begun during the call to everything downstream.
+  //
+  // addEventListener rather than assigning .onended, which is what the in-call path does
+  // with a track it created itself: this track arrives through props, and overwriting a
+  // property of something owned upstream is both a lint error here and a real hazard —
+  // the dialog clears its own handler on handover precisely so neither side clobbers the
+  // other's. The listener is removed on unmount for the same reason.
   useEffect(() => {
-    if (screenTrack) {
-      setCurrentScreenTrack(screenTrack);
-    } else if (screenStreamRef.current) {
-      const t = screenStreamRef.current.getVideoTracks()[0];
-      if (t) setCurrentScreenTrack(t);
+    const track = devicePrefs.screenTrack;
+    if (!track) return;
+
+    // finish() tears down via screenStreamRef; the dialog hands over the track alone, so
+    // wrap it. Stopping this wrapper's tracks stops the same underlying capture.
+    screenStreamRef.current = new MediaStream([track]);
+
+    const settings = track.getSettings() as MediaTrackSettings & { displaySurface?: string };
+    if (settings.displaySurface && settings.displaySurface !== "monitor") {
+      sendSignal(session, "screen_share_partial", Date.now() - startRef.current, {
+        displaySurface: settings.displaySurface,
+      });
     }
-  }, [screenTrack, screenStreamRef]);
+
+    const onEnded = () => {
+      setCurrentScreenTrack(null);
+      sendSignal(session, "screen_share_stopped", Date.now() - startRef.current);
+    };
+    track.addEventListener("ended", onEnded);
+    return () => track.removeEventListener("ended", onEnded);
+    // Mount-only: the handed-over track is fixed for the life of this component.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function toggleScreenShare() {
     if (currentScreenTrack && currentScreenTrack.readyState === "live") {
       currentScreenTrack.stop();
       setCurrentScreenTrack(null);
-    } else {
-      try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-        screenStreamRef.current = stream;
-        const track = stream.getVideoTracks()[0];
-        setCurrentScreenTrack(track);
-        track.onended = () => setCurrentScreenTrack(null);
-      } catch {}
+      // Stopping on purpose is the same event the reviewer used to see when a share was
+      // abandoned mid-interview, so it is reported the same way.
+      sendSignal(session, "screen_share_stopped", Date.now() - startRef.current);
+      return;
+    }
+
+    setScreenShareError(null);
+    try {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error(
+          "Screen sharing isn't supported in this browser. Please use Chrome, Edge, or Firefox."
+        );
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      screenStreamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw new Error("No video track found in the screen share.");
+
+      setCurrentScreenTrack(track);
+      everSharedRef.current = true;
+      // Accepted — the ask is answered, so stop asking.
+      setScreenShareRequested(false);
+
+      // Both of these used to be reported by the pre-join gate, which no longer exists.
+      // Sharing a single tab or window instead of the whole screen is noted for the
+      // reviewer, never blocked; ending the share is reported whether it was stopped from
+      // this button or from the browser's own "Stop sharing" bar.
+      const settings = track.getSettings() as MediaTrackSettings & { displaySurface?: string };
+      if (settings.displaySurface && settings.displaySurface !== "monitor") {
+        sendSignal(session, "screen_share_partial", Date.now() - startRef.current, {
+          displaySurface: settings.displaySurface,
+        });
+      }
+      track.onended = () => {
+        setCurrentScreenTrack(null);
+        sendSignal(session, "screen_share_stopped", Date.now() - startRef.current);
+      };
+    } catch (err: unknown) {
+      // Shown rather than swallowed: when the interviewer has just asked for the screen,
+      // a silently-dismissed picker leaves both sides waiting on each other.
+      if (
+        err instanceof DOMException &&
+        (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")
+      ) {
+        setScreenShareError("Screen sharing was cancelled or blocked. You can try again.");
+      } else if (err instanceof DOMException && err.name === "AbortError") {
+        setScreenShareError("No screen was selected. You can try again.");
+      } else {
+        setScreenShareError(
+          err instanceof Error ? err.message : "Couldn't start screen sharing. Please try again."
+        );
+      }
     }
   }
 
-  // Live Speech Recognition: stream candidate's speech to interviewer live transcript panel
+  // Stream the candidate's speech to the interviewer's live transcript panel. Preferred path is
+  // instant realtime streaming (upload-only here; the text is shown on the interviewer side); if
+  // the backend realtime path is unavailable it falls back to the chunk-upload path below.
+  // startedAtMs is omitted on purpose: this side is upload-only, so the displayed offset (computed
+  // on the interviewer side) is irrelevant here, and reading startRef during render isn't needed.
+  const { fellBack: realtimeFellBack } = useRealtimeTranscribe({
+    sessionId: session.id,
+    role: "candidate",
+    enabled: true,
+    token: session.join_token,
+  });
   useLiveSpeech({
     sessionId: session.id,
     speaker: "candidate",
-    enabled: true,
+    enabled: realtimeFellBack,
     startedAtMs: startRef.current,
     authToken: session.join_token,
     tokenHeaderKey: "X-Interview-Token",
   });
 
+  // Both toggles drive two captures: the call's stream inside WebRTCRoom, and the separate
+  // proctoring stream this component records and uploads. Only the first used to be
+  // flipped, so "Mute mic" silenced the interviewer while the recording kept listening —
+  // and once the pre-join dialog could start the interview muted, unmuting would never have
+  // brought the recording back at all.
   function toggleMic() {
-    setMicMuted(webrtcApiRef.current?.toggleMic() ?? false);
+    const muted = webrtcApiRef.current?.toggleMic() ?? false;
+    streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+    setMicMuted(muted);
     setMuteRequested(false);
   }
   function toggleCamera() {
-    setCameraOff(webrtcApiRef.current?.toggleCamera() ?? false);
+    const off = webrtcApiRef.current?.toggleCamera() ?? false;
+    streamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !off));
+    cameraOffRef.current = off;
+    setCameraOff(off);
+  }
+  function toggleFullscreen() {
+    setIsFullscreenOn(webrtcApiRef.current?.toggleFullscreen() ?? false);
   }
 
-  function pushSignal(signal_type: SignalType) {
+  // meta is optional and carried through to the reviewer's timeline. For the gaze signals
+  // it records which way the eyes went, so a flag raised weeks earlier can be read back as
+  // "eyes down" rather than an unqualified "gaze off-screen" that nobody can now check.
+  function pushSignal(signal_type: SignalType, meta?: Record<string, unknown>) {
     pendingSignals.current.push({
       signal_type,
       session_offset_ms: Date.now() - startRef.current,
+      ...(meta ? { meta } : {}),
     });
   }
 
@@ -777,6 +889,9 @@ function InterviewRecorder({
     // fullscreenElement/fullscreenchange, which the plain unprefixed versions miss there.
     let wasFullscreen = isFullscreenActive();
     const stopWatchingFullscreen = watchFullscreenChange(() => {
+      // Also keeps the Fullscreen button's label accurate when exited via Esc instead of
+      // the button itself, not just the integrity-signal bookkeeping below.
+      setIsFullscreenOn(isFullscreenActive());
       if (isFullscreenActive()) {
         wasFullscreen = true;
       } else if (wasFullscreen) {
@@ -799,11 +914,32 @@ function InterviewRecorder({
     // call (the extension doesn't uninstall itself mid-interview), so this only pushes
     // the signal once rather than every 4s for the remainder of the interview.
     let aiExtensionFlagged = false;
+    let tamperFlagged = false;
     const extensionInterval = setInterval(() => {
-      if (aiExtensionFlagged) return;
-      if (detectAiExtensionArtifacts()) {
+      if (!aiExtensionFlagged && detectAiExtensionArtifacts()) {
         aiExtensionFlagged = true;
         pushSignal("ai_extension_detected");
+        // Told directly rather than only reported to the interviewer. Someone who left an
+        // assistant installed and didn't think about it can act on this; someone who did
+        // it deliberately now knows it was seen. Either way the flag still stands.
+        setProctoringWarning(
+          "An AI assistant browser extension was detected on this page. Please disable or " +
+            "remove it and reload — this has been noted for the reviewer."
+        );
+      }
+
+      // Checked on the same cadence: an extension can be switched on part-way through, and
+      // the point of this one is that it disables the checks around it.
+      if (!tamperFlagged) {
+        const tamper = detectProctoringTamper();
+        if (tamper) {
+          tamperFlagged = true;
+          pushSignal("proctoring_tamper_detected");
+          setProctoringWarning(
+            `${tamper}. A browser extension is interfering with this interview page. ` +
+              "Please disable it and reload — this has been noted for the reviewer."
+          );
+        }
       }
     }, 4000);
 
@@ -855,7 +991,13 @@ function InterviewRecorder({
     // Consecutive-hit counters so a single bad frame (blink, brief head turn) doesn't flag —
     // only sustained conditions do, matching the roadmap's "never an alarm on its own" rule.
     let gazeAwayStreak = 0;
+    let downGazeStreak = 0;
     let secondFaceStreak = 0;
+    // One report per episode — see the emission logic below.
+    let gazeAwayReported = false;
+    let downGazeReported = false;
+    let secondFaceReported = false;
+    let motionReported = false;
 
     navigator.mediaDevices
       .getUserMedia({
@@ -864,11 +1006,27 @@ function InterviewRecorder({
           height: { ideal: 480, max: 720 },
           frameRate: { ideal: 15, max: 24 }
         },
-        audio: true
+        // Processed audio, matching the live-transcript capture: autoGainControl in particular
+        // boosts a soft-spoken / far-from-mic candidate to a usable level, so the saved recording
+        // isn't near-silent and the post-interview transcription (and AI score) has real speech to
+        // work with instead of silence that Whisper hallucinates over.
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        }
       })
       .then((s) => {
         stream = s;
         streamRef.current = s;
+
+        // The proctoring capture is a second, independent getUserMedia — so the pre-join
+        // choices have to be applied here as well as to the call. Without this, a candidate
+        // who switched the camera off would still be recorded and uploaded in 5s chunks
+        // while the UI told them it was off.
+        if (!devicePrefs.cameraEnabled) s.getVideoTracks().forEach((t) => (t.enabled = false));
+        if (!devicePrefs.micEnabled) s.getAudioTracks().forEach((t) => (t.enabled = false));
+
         if (videoRef.current) videoRef.current.srcObject = s;
 
         const recorder = new MediaRecorder(s, { mimeType: "video/webm" });
@@ -917,24 +1075,71 @@ function InterviewRecorder({
         // this; only the derived signal (e.g. "gaze off-screen") gets sent to the backend.
         faceInterval = setInterval(async () => {
           if (!videoRef.current) return;
+          // A disabled video track delivers black frames, and black frames are not evidence
+          // of anything — read as proctoring input they would manufacture "no face" and
+          // "looking away" for as long as the camera stayed off. The camera being off is
+          // already its own plainly visible fact; it should not also become a flag.
+          if (cameraOffRef.current) return;
           const result = await detectFace(videoRef.current);
           if (!result) return;
 
+          // Reported once per episode, not once per frame. These conditions persist for as
+          // long as they last, and re-sending every 800ms produced hundreds of identical
+          // rows — one minute of looking away was ~75 events, which buried every other
+          // signal in the interviewer's feed and made the thing unreadable precisely when
+          // it mattered. The flag resets when the condition clears, so a genuine second
+          // occurrence is still reported.
           if (result.faceCount > 1) {
             secondFaceStreak++;
-            if (secondFaceStreak >= 2) pushSignal("second_face");
+            if (secondFaceStreak >= 2 && !secondFaceReported) {
+              secondFaceReported = true;
+              pushSignal("second_face");
+            }
           } else {
             secondFaceStreak = 0;
+            secondFaceReported = false;
           }
 
           if (result.gazeOffScreen) {
             gazeAwayStreak++;
-            if (gazeAwayStreak >= 3) pushSignal("gaze_off_screen");
+            if (gazeAwayStreak >= 3 && !gazeAwayReported) {
+              gazeAwayReported = true;
+              pushSignal("gaze_off_screen", {
+                direction: result.gazeDirection,
+                eyeTracked: result.usedBlendshapes,
+              });
+            }
           } else {
             gazeAwayStreak = 0;
+            gazeAwayReported = false;
           }
 
-          if (result.excessiveMotion) pushSignal("excessive_motion");
+          // The specific case worth interrupting the interviewer for: eyes held below the
+          // screen line rather than merely off it. The detector's own stabiliser has
+          // already required ~2.4s before calling it "down"; these extra samples take the
+          // total past 4s, which is well beyond a glance at the keyboard and into the
+          // territory of reading something. Still one report per episode — a candidate
+          // working from paper notes would otherwise generate a row every 800ms all
+          // interview, which is how a feed stops being read.
+          if (result.downwardGaze) {
+            downGazeStreak++;
+            if (downGazeStreak >= 2 && !downGazeReported) {
+              downGazeReported = true;
+              pushSignal("sustained_downward_gaze", { eyeTracked: result.usedBlendshapes });
+            }
+          } else {
+            downGazeStreak = 0;
+            downGazeReported = false;
+          }
+
+          if (result.excessiveMotion) {
+            if (!motionReported) {
+              motionReported = true;
+              pushSignal("excessive_motion");
+            }
+          } else {
+            motionReported = false;
+          }
         }, 800);
       })
       .catch((err) => setCameraError(cameraErrorMessage(err)));
@@ -989,13 +1194,25 @@ function InterviewRecorder({
 
     // Everything media-related stops here, unconditionally, before any network call — a
     // failed request below must never leave the candidate's camera/mic/screen-share
-    // running. (The live call's own camera/mic releases separately, via WebRTCRoom's own
-    // unmount cleanup once onDone() below causes the parent to stop rendering this stage —
-    // guaranteed by the finally, not left contingent on the network calls succeeding.)
+    // running. The live call's devices are cut explicitly rather than waiting for
+    // WebRTCRoom to unmount: that unmount only happens once onDone() re-renders the parent,
+    // so the camera light stayed on for a moment after the interview had visibly finished.
+    webrtcApiRef.current?.stopMedia();
     recorderRef.current?.stop();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     screenStreamRef.current?.getTracks().forEach((t) => t.stop());
     if (isFullscreenActive()) exitFullscreen().catch(() => {});
+
+    // Recorded once, here, because it is a fact about the whole interview rather than a
+    // moment in it. Low weight and excluded from standalone flagging (services/
+    // integrity.py) — sharing is optional, so this is context for the reviewer, not an
+    // accusation.
+    if (!everSharedRef.current) {
+      pendingSignals.current.push({
+        signal_type: "screen_share_never",
+        session_offset_ms: Date.now() - startRef.current,
+      });
+    }
 
     let hadError = false;
     try {
@@ -1023,6 +1240,12 @@ function InterviewRecorder({
           Live call below — stay on this tab and answer the questions you&apos;re asked.
         </p>
       )}
+      {proctoringWarning && (
+        <div className="w-full max-w-2xl px-4 py-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-sm">
+          <p className="font-semibold mb-0.5">⚠️ Please close this before continuing</p>
+          <p className="text-xs leading-relaxed">{proctoringWarning}</p>
+        </div>
+      )}
       <div className="w-full max-w-2xl h-[420px]">
         <WebRTCRoom
           sessionId={session.id}
@@ -1030,11 +1253,17 @@ function InterviewRecorder({
           role="candidate"
           iceServers={session.ice_servers}
           extraVideoTrack={currentScreenTrack}
+          initialCameraEnabled={devicePrefs.cameraEnabled}
+          initialMicEnabled={devicePrefs.micEnabled}
           enableEyeTracking={true}
           onApiReady={(api) => {
             webrtcApiRef.current = api;
           }}
           onMuteRequested={() => setMuteRequested(true)}
+          onScreenShareRequested={() => {
+            setScreenShareRequested(true);
+            setScreenShareError(null);
+          }}
           onPeerEnded={() => finish(false)}
           livekitToken={session.livekit_token}
           livekitUrl={session.livekit_url}
@@ -1048,6 +1277,31 @@ function InterviewRecorder({
           </button>
         </p>
       )}
+      {screenShareRequested && !currentScreenTrack && (
+        <div className="w-full max-w-2xl px-4 py-3 rounded-lg bg-blue-50 border border-blue-300 text-blue-900 flex items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-semibold">The interviewer asked you to share your screen</p>
+            <p className="text-xs mt-0.5">
+              Your browser will ask which screen or window to share. Sharing your entire
+              screen is preferred.
+            </p>
+          </div>
+          <div className="flex gap-2 shrink-0">
+            <button onClick={toggleScreenShare} className="btn-primary text-xs px-3 py-1.5">
+              Share my screen
+            </button>
+            <button
+              onClick={() => setScreenShareRequested(false)}
+              className="btn-outline text-xs px-2 py-1.5"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+      {screenShareError && (
+        <p className="text-xs text-red-600 max-w-2xl text-center">{screenShareError}</p>
+      )}
       <div className="flex gap-2">
         <button onClick={toggleMic} className="btn-outline text-xs px-2 py-1">
           {micMuted ? "Unmute mic" : "Mute mic"}
@@ -1057,6 +1311,9 @@ function InterviewRecorder({
         </button>
         <button onClick={toggleScreenShare} className="btn-outline text-xs px-2 py-1">
           {currentScreenTrack ? "🖥️ Screen sharing (Active)" : "🖥️ Share screen"}
+        </button>
+        <button onClick={toggleFullscreen} className="btn-outline text-xs px-2 py-1">
+          {isFullscreenOn ? "⛶ Exit fullscreen" : "⛶ Fullscreen"}
         </button>
       </div>
       {/* Not display:none deliberately — some browsers stop maintaining a live decoded

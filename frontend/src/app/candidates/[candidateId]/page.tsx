@@ -17,10 +17,13 @@ const CATEGORIES = ["skills", "experience", "education", "certifications", "comm
 const MANUAL_ADJUSTMENT_LIMIT = 20;
 
 export default function CandidateDetailPage() {
-  const { prompt, toast } = useDialog();
+  const { prompt, toast, confirm } = useDialog();
   const { candidateId } = useParams<{ candidateId: string }>();
   const router = useRouter();
   const [candidate, setCandidate] = useState<Candidate | null>(null);
+  // Re-scoring makes two LLM calls (parse, then score) and takes a few seconds, so the
+  // button has to say so — otherwise it reads as having done nothing and gets pressed again.
+  const [rescoring, setRescoring] = useState(false);
   const [sessions, setSessions] = useState<InterviewSession[]>([]);
   const [notFound, setNotFound] = useState(false);
   const [interviewSession, setInterviewSession] = useState<InterviewSession | null>(null);
@@ -64,15 +67,27 @@ export default function CandidateDetailPage() {
     }
   }
 
-  async function handleScreeningDetails(noticePeriodDays: number | null, expectedSalary: number | null) {
+  // Re-reads the resume on disk and regenerates the evaluation. Needed because a candidate
+  // is otherwise scored exactly once, at upload, and never again — so a correction to the
+  // rubric or the parser never reaches anyone already in the system, and re-uploading the
+  // same CV is caught by duplicate detection rather than re-scoring them.
+  async function handleRescore() {
+    const confirmed = await confirm({
+      title: "Re-run the AI evaluation?",
+      description:
+        "Re-reads the stored resume and regenerates the scores and breakdown using the current rubric. Your own decision, score adjustment and notes are kept.",
+      confirmLabel: "Re-run evaluation",
+    });
+    if (!confirmed) return;
+    setRescoring(true);
     try {
-      await postJson(`/candidates/${candidateId}/screening-details`, {
-        notice_period_days: noticePeriodDays,
-        expected_salary: expectedSalary,
-      });
+      await postJson(`/candidates/${candidateId}/rescore`, {});
       refresh();
+      toast({ variant: "success", message: "AI evaluation regenerated." });
     } catch (err) {
-      showError(err, "Could not save screening details.");
+      showError(err, "Could not re-run the AI evaluation.");
+    } finally {
+      setRescoring(false);
     }
   }
 
@@ -192,9 +207,19 @@ export default function CandidateDetailPage() {
           <h1 className="text-xl font-semibold mt-1">
             {candidate.full_name ?? candidate.email ?? "Unnamed candidate"}
           </h1>
-          <button onClick={handleDownloadFitReport} className="btn-outline text-xs px-2 py-1">
-            Download fit report (PDF)
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleRescore}
+              disabled={rescoring}
+              className="btn-outline text-xs px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Re-reads the stored resume and regenerates the AI scores and breakdown"
+            >
+              {rescoring ? "Re-evaluating…" : "Re-run AI evaluation"}
+            </button>
+            <button onClick={handleDownloadFitReport} className="btn-outline text-xs px-2 py-1">
+              Download fit report (PDF)
+            </button>
+          </div>
         </div>
         <p className="text-sm text-zinc-500">
           {candidate.email} {candidate.phone && `· ${candidate.phone}`}
@@ -409,6 +434,102 @@ export default function CandidateDetailPage() {
         </Section>
       )}
 
+      {/* Experience measured from the employment-history dates, rather than the figure the
+          resume states for itself. */}
+      {candidate.experience_analysis && (
+        <Section title="Experience & Employment History">
+          {(() => {
+            const exp = candidate.experience_analysis!;
+            const measured = exp.basis === "employment_history";
+            // Only worth drawing attention to when the resume overstates by a meaningful
+            // margin — a few months either way is rounding, not a discrepancy.
+            const overstated =
+              measured && exp.discrepancy_years !== null && exp.discrepancy_years >= 1;
+            return (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <span className="text-zinc-500 block">
+                      {measured ? "Calculated from employment history" : "Stated on resume"}
+                    </span>
+                    <span className="text-lg font-bold text-zinc-900">
+                      {measured ? exp.computed_years : exp.claimed_years}
+                      <span className="text-xs font-medium text-zinc-500"> yrs</span>
+                      {measured && exp.approximate && (
+                        <span className="text-[11px] font-normal text-zinc-400"> (approx.)</span>
+                      )}
+                    </span>
+                  </div>
+                  {measured && exp.claimed_years !== null && (
+                    <div>
+                      <span className="text-zinc-500 block">Stated on resume</span>
+                      <span
+                        className={`text-lg font-bold ${overstated ? "text-amber-700" : "text-zinc-900"}`}
+                      >
+                        {exp.claimed_years}
+                        <span className="text-xs font-medium text-zinc-500"> yrs</span>
+                      </span>
+                    </div>
+                  )}
+                  <div>
+                    <span className="text-zinc-500 block">Currently employed</span>
+                    <span className="text-sm font-semibold text-zinc-900">
+                      {exp.currently_employed ? "Yes" : "No"}
+                    </span>
+                  </div>
+                </div>
+
+                {overstated && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+                    The resume states {exp.claimed_years} yrs, but the dates on the listed
+                    roles add up to {exp.computed_years}. Worth confirming with the candidate
+                    — overlapping roles are counted once here, and a stated total often
+                    includes internships or study.
+                  </p>
+                )}
+
+                {exp.gaps.length > 0 && (
+                  <div>
+                    <span className="text-[11px] uppercase font-bold text-zinc-500">
+                      Employment gaps
+                    </span>
+                    <ul className="mt-1 space-y-1">
+                      {exp.gaps.map((gap, i) => (
+                        <li
+                          key={i}
+                          className="text-xs text-zinc-700 bg-zinc-50 border border-zinc-200 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-3"
+                        >
+                          <span>
+                            {gap.start} → {gap.ongoing ? "present" : gap.end}
+                            {gap.ongoing && (
+                              <span className="text-zinc-500"> (not currently in a listed role)</span>
+                            )}
+                          </span>
+                          <span className="font-semibold shrink-0">
+                            {gap.months} {gap.months === 1 ? "month" : "months"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Gaps of 3+ months between listed roles. A gap is a question to ask,
+                      not a mark against the candidate.
+                    </p>
+                  </div>
+                )}
+
+                {exp.unparsed_roles.length > 0 && (
+                  <p className="text-xs text-zinc-500">
+                    Couldn&apos;t read dates for {exp.unparsed_roles.join(", ")} — the figure
+                    above falls back to what the resume states.
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+        </Section>
+      )}
+
       {/* Campus Metadata if available */}
       {candidate.campus_metadata && (
         <Section title="Campus Interview / College Profile">
@@ -462,10 +583,6 @@ export default function CandidateDetailPage() {
           </ul>
         </Section>
       )}
-
-      <Section title="Screening details">
-        <ScreeningDetailsForm candidate={candidate} onSubmit={handleScreeningDetails} />
-      </Section>
 
       <Section title="HR decision">
         <OverrideForm candidate={candidate} onSubmit={handleOverride} />
@@ -615,51 +732,6 @@ function ManualAdjustmentForm({
           Apply
         </button>
       </div>
-    </div>
-  );
-}
-
-function ScreeningDetailsForm({
-  candidate,
-  onSubmit,
-}: {
-  candidate: Candidate;
-  onSubmit: (noticePeriodDays: number | null, expectedSalary: number | null) => void;
-}) {
-  const [noticePeriod, setNoticePeriod] = useState(
-    candidate.notice_period_days != null ? String(candidate.notice_period_days) : ""
-  );
-  const [expectedSalary, setExpectedSalary] = useState(
-    candidate.expected_salary != null ? String(candidate.expected_salary) : ""
-  );
-
-  return (
-    <div className="flex items-center gap-2">
-      <input
-        type="number"
-        min={0}
-        value={noticePeriod}
-        onChange={(e) => setNoticePeriod(e.target.value)}
-        placeholder="Notice (days)"
-        className="text-xs border border-zinc-300 rounded px-2 py-0.5 w-28"
-      />
-      <input
-        type="number"
-        min={0}
-        value={expectedSalary}
-        onChange={(e) => setExpectedSalary(e.target.value)}
-        placeholder="Expected salary"
-        className="text-xs border border-zinc-300 rounded px-2 py-0.5 flex-1"
-      />
-      <button
-        type="button"
-        onClick={() =>
-          onSubmit(noticePeriod ? Number(noticePeriod) : null, expectedSalary ? Number(expectedSalary) : null)
-        }
-        className="btn-outline text-xs px-2 py-1"
-      >
-        Save
-      </button>
     </div>
   );
 }

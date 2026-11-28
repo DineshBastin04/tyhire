@@ -3,12 +3,19 @@
 import { useParams } from "next/navigation";
 import Image from "next/image";
 import { useEffect, useRef, useState, useCallback } from "react";
-import { BASE_URL, getJson, postForm, postJson } from "@/lib/api";
+import { BASE_URL, getJson, postForm, postJson, interviewerCompleteInterview } from "@/lib/api";
 import { useDialog } from "@/components/Dialog";
 import WebRTCRoom, { type WebRTCApi } from "@/components/WebRTCRoom";
+import DeviceSetupDialog, {
+  DEFAULT_DEVICE_PREFS,
+  type DevicePrefs,
+} from "@/components/DeviceSetupDialog";
+import { GAZE_TONE } from "@/components/EyeTrackingOverlay";
+import type { GazeStatus } from "@/lib/eyeGazeTracker";
 import LiveTranscriptFeed from "@/components/LiveTranscriptFeed";
 import { useLiveSpeech, type LiveTranscriptItem } from "@/lib/useLiveSpeech";
-import { exitFullscreen, isFullscreenActive, requestFullscreen } from "@/lib/fullscreen";
+import { useRealtimeTranscribe } from "@/lib/useRealtimeTranscribe";
+import { exitFullscreen, isFullscreenActive, onFullscreenChange } from "@/lib/fullscreen";
 import type { FacialAffectAnalysis, InterviewSession, LiveSignalEvent, SignalType, VoiceToneAnalysis } from "@/lib/types";
 
 // Pragmatic email shape check — mirrors the backend guard on /send-report (TYH-003).
@@ -32,14 +39,20 @@ export interface SuggestedQuestion {
 }
 
 export interface AnswerEvaluation {
-  accuracy_score: number;
-  verdict: "strong" | "partially_correct" | "superficial" | "inaccurate" | "scripted_delivery";
+  // "question" = scored against the active question; "freeform" = understood from the answer alone
+  // (no active question), so scoring fields are null/empty and hr_summary is the understanding.
+  mode: "question" | "freeform";
+  accuracy_score: number | null;
+  verdict: "strong" | "partially_correct" | "superficial" | "inaccurate" | "scripted_delivery" | null;
   concepts_covered: string[];
   concepts_missing: string[];
-  depth_rating: "deep" | "adequate" | "surface";
+  depth_rating: "deep" | "adequate" | "surface" | null;
   fluff_detected: boolean;
   teleprompter_speech_flag: boolean;
   hr_summary: string;
+  /** Up to 3 ranked follow-ups, best first. */
+  suggested_followups: string[];
+  /** Back-compat: the first follow-up. */
   suggested_followup: string;
 }
 
@@ -71,9 +84,36 @@ const SIGNAL_LABELS: Record<SignalType, string> = {
   devtools_open: "Browser DevTools possibly open",
   screen_share_partial: "Shared a tab/window, not full screen",
   screen_share_stopped: "Stopped screen sharing",
+  screen_share_never: "Never shared their screen",
   location_mismatch: "IP location doesn't match stated location",
   ai_extension_detected: "AI answer-helper browser extension detected",
   teleprompter_reading: "Teleprompter / Script-reading eye motion pattern",
+  proctoring_tamper_detected: "Extension interfering with proctoring (focus/visibility faked)",
+  sustained_downward_gaze: "Eyes held below the screen — reading something off-screen",
+};
+
+/** The header pill is the one gaze readout always on screen, so it names the direction
+ * rather than only whether the candidate is engaged — "looking away" and "eyes down at
+ * something" call for different questions from the interviewer. */
+const HEADER_GAZE_LABEL: Record<GazeStatus, string> = {
+  focused: "🟢 Gaze: Focused On Screen",
+  looking_down: "👁️ Eyes Down — Off-Screen",
+  looking_up: "Gaze: Upward",
+  turned_away: "🔴 Gaze: Looking Away",
+  teleprompter_reading: "⚠️ Teleprompter Reading",
+  no_face: "Gaze: No Face Detected",
+};
+
+/** The telemetry panel has room to say what was actually measured, and should: an
+ * interviewer deciding how much weight to put on this deserves the finding in plain words,
+ * not a colour. */
+const TELEMETRY_GAZE_LABEL: Record<GazeStatus, string> = {
+  focused: "🟢 Eyes on screen (iris tracking: focused)",
+  looking_down: "👁️ Eyes held below the screen — reading something off-screen",
+  looking_up: "Eyes directed above the screen",
+  turned_away: "🔴 Eyes directed away from the screen",
+  teleprompter_reading: "⚠️ Teleprompter Script Reading Detected (Horizontal scanning)",
+  no_face: "No face in frame",
 };
 
 const DECISION_OPTIONS: { value: "proceed" | "concern" | "reject"; label: string; className: string }[] = [
@@ -81,6 +121,45 @@ const DECISION_OPTIONS: { value: "proceed" | "concern" | "reject"; label: string
   { value: "concern", label: "Some concern", className: "bg-amber-600 hover:bg-amber-700 text-white font-medium shadow-sm" },
   { value: "reject", label: "Reject", className: "bg-red-600 hover:bg-red-700 text-white font-medium shadow-sm" },
 ];
+
+/** Signals that shouldn't wait for the post-interview review. These are the ones that
+ * indicate active assistance rather than ordinary nervous behaviour — a glance off-screen
+ * or a brief focus loss stays in the Signals tab, where it belongs. */
+const CRITICAL_SIGNAL_TYPES: Set<SignalType> = new Set([
+  "unauthorized_app_detected",
+  "ai_extension_detected",
+  "proctoring_tamper_detected",
+  "virtual_camera",
+  "second_face",
+  "second_voice",
+  "voice_mismatch",
+  "external_display_detected",
+  "teleprompter_reading",
+  // The candidate navigated away mid-interview (switched browser tab / lost window focus) —
+  // surfaced live as a toast, same as a second face, so the interviewer can react in the moment
+  // instead of only finding it in the post-interview signal log.
+  "tab_switch",
+  "window_blur",
+  // Surfaced live rather than left for the post-interview review, which is the only point
+  // at which it is useful: the interviewer can look at the candidate and ask. By the time
+  // anyone reads the report, "were they reading notes or a phone?" is unanswerable.
+  // Deliberately NOT treated as evidence on its own — see LOW_SIGNAL_ALONE in
+  // backend/app/services/integrity.py.
+  "sustained_downward_gaze",
+]);
+
+/** Names the offending application where the detector reported one — "an unauthorised app
+ * is running" is far less actionable than knowing it is Interview Coder. */
+function describeCriticalSignal(signal: LiveSignalEvent): string {
+  const label = SIGNAL_LABELS[signal.signal_type] ?? signal.signal_type;
+  const apps = signal.meta?.apps;
+  if (Array.isArray(apps) && apps.length > 0) {
+    return `${label}: ${apps.map(String).join(", ")}`;
+  }
+  const reason = signal.meta?.reason;
+  if (typeof reason === "string" && reason) return `${label} — ${reason}`;
+  return label;
+}
 
 function formatOffset(ms: number): string {
   const totalSeconds = Math.max(0, Math.round(ms / 1000));
@@ -96,17 +175,22 @@ export default function InterviewerCapturePage() {
   const [recording, setRecording] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
+  const [recordingWarning, setRecordingWarning] = useState<string | null>(null);
   const [liveSignals, setLiveSignals] = useState<LiveSignalEvent[]>([]);
   const [sentimentSamples, setSentimentSamples] = useState<SentimentSample[]>([]);
   const [decision, setDecision] = useState<"proceed" | "concern" | "reject" | null>(null);
   const [decisionNotes, setDecisionNotes] = useState("");
   const [savingDecision, setSavingDecision] = useState(false);
   const [activeTab, setActiveTab] = useState<"questions" | "transcript" | "sentiment" | "proctoring" | "evaluation">("questions");
-  const [isCandidateGazeFocused, setIsCandidateGazeFocused] = useState(true);
-  const [isTeleprompterReading, setIsTeleprompterReading] = useState(false);
+  // One piece of state for the candidate's gaze, not three. This was a pair of booleans
+  // (focused / teleprompter) that could not express "eyes down" at all, and keeping them
+  // beside the status would mean three values that can disagree about the same instant.
+  const [candidateGazeStatus, setCandidateGazeStatus] = useState<GazeStatus>("focused");
+  const isTeleprompterReading = candidateGazeStatus === "teleprompter_reading";
 
   // AI-Suggested Questions & Live Answer Evaluation
   const [suggestedQuestions, setSuggestedQuestions] = useState<SuggestedQuestion[]>([]);
+  const [refreshingQuestions, setRefreshingQuestions] = useState(false);
   const [activeQuestion, setActiveQuestion] = useState<SuggestedQuestion | null>(null);
   const [activeEvaluation, setActiveEvaluation] = useState<AnswerEvaluation | null>(null);
   const [evaluatingAnswer, setEvaluatingAnswer] = useState(false);
@@ -118,7 +202,6 @@ export default function InterviewerCapturePage() {
   const [sendingEmail, setSendingEmail] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
   const [emailRecipient, setEmailRecipient] = useState("");
-  const [closeFailed, setCloseFailed] = useState(false);
   const { toast } = useDialog();
 
   // Manual test utterance input
@@ -126,10 +209,35 @@ export default function InterviewerCapturePage() {
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  // Consecutive failed chunk uploads. One is ordinary — the backend restarting, a blip,
+  // or the last chunk racing the page unload when the call ends. A run of them means the
+  // interviewer's audio track is actually losing material, which they should know before
+  // they rely on the transcript.
+  const chunkFailuresRef = useRef(0);
   const webrtcApiRef = useRef<WebRTCApi | null>(null);
   const [micMuted, setMicMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
+  // What the pre-join dialog chose. Unlike the candidate page — where the call lives in a
+  // child that mounts after the choice is made — this component is already mounted when the
+  // dialog closes, so the choice is also pushed into micMuted/cameraOff by hand there.
+  const [devicePrefs, setDevicePrefs] = useState<DevicePrefs>(DEFAULT_DEVICE_PREFS);
+  const [setupOpen, setSetupOpen] = useState(false);
+  // The interviewer's own screen share — for walking a candidate through a diagram or a
+  // code sample. Separate from requestScreenShare() below, which only asks the candidate to
+  // share theirs. The candidate's view already renders an incoming screen track, so this
+  // needs no counterpart there.
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const [screenTrack, setScreenTrack] = useState<MediaStreamTrack | null>(null);
   const [muteRequestSent, setMuteRequestSent] = useState(false);
+  const [screenShareRequestSent, setScreenShareRequestSent] = useState(false);
+  const [isFullscreenOn, setIsFullscreenOn] = useState(false);
+  // Toasts raised over the call itself. The banner above the grid is the standing record;
+  // this is what actually catches the eye of someone looking at the candidate rather than
+  // at the page furniture.
+  const [alertToasts, setAlertToasts] = useState<{ key: string; text: string }[]>([]);
+  // Signals already toasted. The live feed is re-fetched whole every 3s, so without this
+  // every poll would re-raise the same alert forever.
+  const toastedSignalsRef = useRef<Set<string>>(new Set());
   const [callEnded, setCallEnded] = useState(false);
   const [joined, setJoined] = useState(false);
   const [callStartTime, setCallStartTime] = useState<number>(Date.now());
@@ -145,15 +253,41 @@ export default function InterviewerCapturePage() {
     return () => clearInterval(timer);
   }, [joined, callEnded, callStartTime]);
 
-  // Browser-agnostic live transcript capture for the interviewer's own side — records and
-  // uploads short chunks for server-side transcription rather than relying on the browser's
-  // own (Chromium-only, unreliable) SpeechRecognition API. isCapturing just drives a
-  // "recording…" indicator; the actual text comes back through the live-transcripts poll
-  // below once the backend finishes transcribing each chunk.
+  // Instant streaming transcription (Route A). This interviewer socket streams the interviewer's
+  // own mic AND receives both speakers' transcript events pushed back, so `realtimeFinals` /
+  // `realtimeInterims` are the live display source. `onCandidateTurn` fires the moment a candidate
+  // utterance is finalized, so answer evaluation (and its suggested follow-up) runs instantly
+  // instead of waiting for the poll debounce. If the backend realtime path is off/unavailable,
+  // `realtimeFellBack` flips true and the chunk-upload path + poll below take over.
+  const runEvalRef = useRef<((text: string) => void) | null>(null);
+  const candidateTextRef = useRef("");
+  const {
+    finals: realtimeFinals,
+    interims: realtimeInterims,
+    fellBack: realtimeFellBack,
+  } = useRealtimeTranscribe({
+    sessionId: session?.id,
+    role: "interviewer",
+    enabled: joined && !callEnded,
+    token: session?.interviewer_join_token ?? undefined,
+    startedAtMs: callStartTime,
+    onCandidateTurn: (text) => {
+      // Skip trivial turns ("yes", "okay, sure") — now that this also runs free-form on every
+      // candidate turn, a word-count floor keeps the per-turn evaluation cost in check.
+      if (text.trim().split(/\s+/).filter(Boolean).length < 6) return;
+      // Evaluate the full answer so far (prior turns + this one), not just the last sentence.
+      const full = `${candidateTextRef.current} ${text}`.trim();
+      runEvalRef.current?.(full || text);
+    },
+  });
+
+  // Chunk-upload fallback — only captures the interviewer's audio when realtime fell back. The
+  // actual text then comes back through the live-transcripts poll below. `isCapturing` drives the
+  // "recording…" indicator in that mode.
   const { isCapturing: interviewerCapturing } = useLiveSpeech({
     sessionId: session?.id,
     speaker: "interviewer",
-    enabled: joined && !callEnded,
+    enabled: joined && !callEnded && realtimeFellBack,
     startedAtMs: callStartTime,
     authToken: session?.interviewer_join_token ?? undefined,
     tokenHeaderKey: "X-Interviewer-Token",
@@ -172,24 +306,43 @@ export default function InterviewerCapturePage() {
       .catch(() => setError("This interviewer link is invalid or has expired."));
   }, [token]);
 
-  // Fetch AI-suggested questions
-  useEffect(() => {
-    if (!session) return;
-    getJson<SuggestedQuestion[]>(`/interviews/${session.id}/suggested-questions`)
-      .then((questions) => {
+  // Fetch AI-suggested questions (refresh=true re-rolls a fresh set — TYH-020).
+  const loadSuggestedQuestions = useCallback(
+    async (refresh = false) => {
+      if (!session) return;
+      if (refresh) setRefreshingQuestions(true);
+      try {
+        const questions = await getJson<SuggestedQuestion[]>(
+          `/interviews/${session.id}/suggested-questions${refresh ? "?refresh=true" : ""}`,
+          { "X-Interviewer-Token": session.interviewer_join_token ?? "" }
+        );
         if (questions && questions.length > 0) {
           setSuggestedQuestions(questions);
           setActiveQuestion(questions[0]);
         }
-      })
-      .catch(() => {});
+      } catch {
+        // non-fatal — the interviewer can still run the call without suggestions
+      } finally {
+        if (refresh) setRefreshingQuestions(false);
+      }
+    },
+    [session]
+  );
 
-    getJson<RatedQuestion[]>(`/interviews/${session.id}/qa-evaluations`)
+  useEffect(() => {
+    if (!session) return;
+    // Initial load (refresh=false) never sets state synchronously; the static rule can't see that.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    loadSuggestedQuestions();
+
+    getJson<RatedQuestion[]>(`/interviews/${session.id}/qa-evaluations`, {
+      "X-Interviewer-Token": session.interviewer_join_token ?? "",
+    })
       .then((evals) => {
         if (evals) setRatedQuestions(evals);
       })
       .catch(() => {});
-  }, [session]);
+  }, [session, loadSuggestedQuestions]);
 
   // Live signals polling
   useEffect(() => {
@@ -204,6 +357,27 @@ export default function InterviewerCapturePage() {
     const interval = setInterval(poll, 3000);
     return () => clearInterval(interval);
   }, [session, callEnded]);
+
+  // Raises a toast over the call the first time each serious signal appears. Keyed on
+  // type + offset because the feed is replaced wholesale on every poll — identity has to
+  // come from the event itself, not from its position in the array.
+  useEffect(() => {
+    const fresh = liveSignals
+      .filter((s) => CRITICAL_SIGNAL_TYPES.has(s.signal_type))
+      .map((s) => ({ key: `${s.signal_type}:${s.session_offset_ms}`, text: describeCriticalSignal(s) }))
+      .filter((t) => !toastedSignalsRef.current.has(t.key));
+
+    if (fresh.length === 0) return;
+    fresh.forEach((t) => toastedSignalsRef.current.add(t.key));
+    setAlertToasts((prev) => [...prev, ...fresh].slice(-3));
+
+    // Long enough to read mid-conversation without having to break off; the banner and
+    // the Signals tab keep it afterwards, so nothing is lost when it goes.
+    const timer = setTimeout(() => {
+      setAlertToasts((prev) => prev.filter((p) => !fresh.some((f) => f.key === p.key)));
+    }, 15000);
+    return () => clearTimeout(timer);
+  }, [liveSignals]);
 
   // Live sentiment polling
   useEffect(() => {
@@ -221,11 +395,14 @@ export default function InterviewerCapturePage() {
     return () => clearInterval(interval);
   }, [session, callEnded]);
 
-  // Live transcripts polling from backend
+  // Live transcripts polling — only the fallback path. When realtime streaming is working the
+  // transcript arrives over the WebSocket (realtimeFinals), so there's no need to poll.
   useEffect(() => {
-    if (!session || callEnded) return;
+    if (!session || callEnded || !realtimeFellBack) return;
     const poll = () =>
-      getJson<LiveTranscriptItem[]>(`/interviews/${session.id}/live-transcripts`)
+      getJson<LiveTranscriptItem[]>(`/interviews/${session.id}/live-transcripts`, {
+        "X-Interviewer-Token": session.interviewer_join_token ?? "",
+      })
         .then((items) => {
           if (items && items.length > 0) {
             setMergedLiveTranscripts(items);
@@ -235,15 +412,24 @@ export default function InterviewerCapturePage() {
     poll();
     const interval = setInterval(poll, 2500);
     return () => clearInterval(interval);
-  }, [session, callEnded]);
+  }, [session, callEnded, realtimeFellBack]);
 
-  // The only source now — both sides upload chunks for server-side transcription and this
-  // polls the merged result back; neither side produces any transcript text locally anymore.
-  const allTranscripts = mergedLiveTranscripts;
+  // Display source: streamed finals when realtime works, polled chunks when it fell back.
+  const allTranscripts = realtimeFellBack ? mergedLiveTranscripts : realtimeFinals;
 
-  // Real-time answer evaluation trigger
+  // Keep the running candidate answer current for the instant onCandidateTurn trigger above.
+  useEffect(() => {
+    candidateTextRef.current = allTranscripts
+      .filter((t) => t.speaker === "candidate")
+      .map((t) => t.text)
+      .join(" ");
+  }, [allTranscripts]);
+
+  // Real-time answer evaluation + follow-up suggestion. Runs in question mode when a question is
+  // active (scores against it) and free-form otherwise (understands the answer and suggests
+  // follow-ups from it alone).
   const runAnswerEvaluation = useCallback(async (customSpeech?: string) => {
-    if (!session || !activeQuestion) return;
+    if (!session) return;
 
     let candidateSpeech = customSpeech;
     if (!candidateSpeech) {
@@ -259,12 +445,18 @@ export default function InterviewerCapturePage() {
 
     setEvaluatingAnswer(true);
     try {
-      const evalResult = await postJson<AnswerEvaluation>(`/interviews/${session.id}/evaluate-live-answer`, {
-        question_id: activeQuestion.id,
-        question_text: activeQuestion.question,
-        expected_concepts: activeQuestion.expected_concepts,
-        candidate_transcript: candidateSpeech,
-      });
+      const evalResult = await postJson<AnswerEvaluation>(
+        `/interviews/${session.id}/evaluate-live-answer`,
+        activeQuestion
+          ? {
+              question_id: activeQuestion.id,
+              question_text: activeQuestion.question,
+              expected_concepts: activeQuestion.expected_concepts,
+              candidate_transcript: candidateSpeech,
+            }
+          : { candidate_transcript: candidateSpeech },
+        { "X-Interviewer-Token": session.interviewer_join_token ?? "" }
+      );
       setActiveEvaluation(evalResult);
     } catch {
       // Degrade gracefully
@@ -273,18 +465,43 @@ export default function InterviewerCapturePage() {
     }
   }, [session, activeQuestion, allTranscripts]);
 
-  // Debounced answer evaluation when new transcripts arrive
+  // Promote a suggested follow-up to the Active Question so the next answer is evaluated against it.
+  const askFollowup = useCallback((text: string) => {
+    setActiveQuestion({
+      id: `followup-${Date.now()}`,
+      category: "Follow-up",
+      question: text,
+      context_reason: "Adaptive follow-up from the candidate's answer",
+      expected_concepts: [],
+      difficulty: "intermediate",
+    });
+    setActiveEvaluation(null);
+    setActiveTab("questions");
+  }, []);
+
+  // Let the realtime onCandidateTurn trigger call the latest runAnswerEvaluation without
+  // re-opening the transcription socket on every render.
   useEffect(() => {
-    if (!activeQuestion || allTranscripts.length === 0) return;
+    runEvalRef.current = runAnswerEvaluation;
+  }, [runAnswerEvaluation]);
+
+  // Debounced answer evaluation — fallback path only. With realtime streaming, evaluation fires
+  // instantly from onCandidateTurn the moment the candidate finishes a turn, so this debounce is
+  // disabled to avoid duplicate (billed) evaluation calls.
+  useEffect(() => {
+    if (!realtimeFellBack || !activeQuestion || allTranscripts.length === 0) return;
     const timer = setTimeout(() => {
       runAnswerEvaluation();
     }, 3500);
     return () => clearTimeout(timer);
-  }, [allTranscripts, activeQuestion, runAnswerEvaluation]);
+  }, [realtimeFellBack, allTranscripts, activeQuestion, runAnswerEvaluation]);
 
   async function handleRateQuestion(rating: "strong_pass" | "needs_followup" | "inaccurate_scripted") {
     if (!session || !activeQuestion) return;
-    const accuracy = activeEvaluation?.accuracy_score ?? 80;
+    // Use the AI's real accuracy for this answer, or null if it hasn't evaluated yet — never a
+    // fabricated default (the old `?? 80` produced misleading "80/100" scores for un-evaluated
+    // answers, which then looked like they contradicted the interviewer's rating).
+    const accuracy = activeEvaluation?.accuracy_score ?? null;
     try {
       const res = await postJson<{ qa_evaluations: RatedQuestion[] }>(`/interviews/${session.id}/rate-question-answer`, {
         question_id: activeQuestion.id,
@@ -293,7 +510,7 @@ export default function InterviewerCapturePage() {
         accuracy_score: accuracy,
         concepts_covered: activeEvaluation?.concepts_covered ?? [],
         concepts_missing: activeEvaluation?.concepts_missing ?? [],
-      });
+      }, { "X-Interviewer-Token": session.interviewer_join_token ?? "" });
       if (res.qa_evaluations) setRatedQuestions(res.qa_evaluations);
     } catch {}
   }
@@ -307,7 +524,7 @@ export default function InterviewerCapturePage() {
         speaker,
         text,
         offset_ms: Date.now() - callStartTime,
-      });
+      }, { "X-Interviewer-Token": session.interviewer_join_token ?? "" });
       if (speaker === "candidate" && activeQuestion) {
         runAnswerEvaluation(text);
       }
@@ -317,7 +534,9 @@ export default function InterviewerCapturePage() {
   const loadConsolidatedReport = useCallback(async () => {
     if (!session) return;
     try {
-      const data = await getJson<Record<string, unknown>>(`/interviews/${session.id}/consolidated-report`);
+      const data = await getJson<Record<string, unknown>>(`/interviews/${session.id}/consolidated-report`, {
+        "X-Interviewer-Token": session.interviewer_join_token ?? "",
+      });
       setConsolidatedReport(data);
       setShowScorecard(true);
     } catch {
@@ -325,20 +544,97 @@ export default function InterviewerCapturePage() {
     }
   }, [session]);
 
-  async function startRecording() {
+  // The PDF endpoint is now interviewer/HR-authed, so it can't be a plain <a href> link (that
+  // navigation wouldn't carry the interviewer token). Fetch it with the token header and hand the
+  // browser a blob to save instead.
+  async function downloadReportPdf() {
+    if (!session) return;
+    try {
+      const res = await fetch(`${BASE_URL}/interviews/${session.id}/consolidated-report/pdf`, {
+        credentials: "include",
+        headers: { "X-Interviewer-Token": session.interviewer_join_token ?? "" },
+      });
+      if (!res.ok) throw new Error("download failed");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `evaluation_${session.id}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast({ variant: "error", message: "Failed to download the report PDF." });
+    }
+  }
+
+  // While the scorecard is open and post-interview scoring is still running ("pending"), re-fetch
+  // the report every few seconds so the "⏳ AI scoring…" indicator resolves to the real auto score
+  // on its own — the interviewer doesn't have to close and reopen the scorecard to see it land.
+  useEffect(() => {
+    if (!showScorecard || !session) return;
+    if (consolidatedReport?.transcript_status !== "pending") return;
+    const id = setInterval(async () => {
+      try {
+        const data = await getJson<Record<string, unknown>>(
+          `/interviews/${session.id}/consolidated-report`,
+          { "X-Interviewer-Token": session.interviewer_join_token ?? "" },
+        );
+        setConsolidatedReport(data); // does NOT reopen the modal if the user closed it
+      } catch {
+        /* transient — keep polling */
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [showScorecard, session, consolidatedReport?.transcript_status]);
+
+  // Takes the choice as an argument rather than reading devicePrefs: this is called from
+  // the same handler that sets that state, and a state update is not visible to the closure
+  // that scheduled it — so reading it here would always see the previous value.
+  async function startRecording(prefs: DevicePrefs = devicePrefs) {
     if (!session) return;
     setMicError(null);
+    setRecordingWarning(null);
+    chunkFailuresRef.current = 0;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        // Processed audio (autoGainControl in particular) so the interviewer's recorded track is a
+        // usable level for transcription, not near-silent. Matches the candidate recording.
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
       streamRef.current = stream;
+      // Joining muted has to mean muted here too. This recorder is independent of the call,
+      // so without this the transcript would carry the interviewer's side of a conversation
+      // the candidate never heard.
+      if (!prefs.micEnabled) stream.getAudioTracks().forEach((t) => (t.enabled = false));
       const recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
       recorder.ondataavailable = async (e) => {
         if (e.data.size === 0) return;
         const form = new FormData();
         form.append("chunk", e.data, "chunk.webm");
-        await postForm(`/interviews/${session.id}/interviewer-recording-chunk`, form, {
-          "X-Interviewer-Token": session.interviewer_join_token ?? "",
-        });
+        // Every periodic upload in this app is best-effort (see the candidate page and
+        // useLiveSpeech), and this one has to be too: it is an async DOM event handler, so
+        // a rejection here has nowhere to go but an unhandled promise rejection — which in
+        // dev is a full-screen "Failed to fetch" overlay thrown over a live interview,
+        // every 5 seconds, for a dropped audio chunk. The upload fires again in 5s anyway,
+        // and `stop()` on End Call flushes a final chunk whose request is routinely
+        // cancelled by the page tearing down, which is not an error worth showing at all.
+        try {
+          await postForm(`/interviews/${session.id}/interviewer-recording-chunk`, form, {
+            "X-Interviewer-Token": session.interviewer_join_token ?? "",
+          });
+          chunkFailuresRef.current = 0;
+          setRecordingWarning(null);
+        } catch {
+          chunkFailuresRef.current += 1;
+          // ~15s of consecutive loss before saying anything, so a single blip stays quiet.
+          if (chunkFailuresRef.current >= 3) {
+            setRecordingWarning(
+              "Your audio recording isn't reaching the server — the saved interview audio may be incomplete."
+            );
+          }
+        }
       };
       recorder.start(5000);
       recorderRef.current = recorder;
@@ -349,35 +645,114 @@ export default function InterviewerCapturePage() {
   }
 
   function endCall(notifyPeer = true) {
+    // Told first, while the connection is still up — the message can't be delivered once
+    // the tracks and socket below are gone.
     if (notifyPeer) {
       webrtcApiRef.current?.notifyPeerEnded();
     }
+
+    // Finalize + score the interview server-side from the interviewer's side. This is the fallback
+    // for when the candidate's laptop dies mid-interview: their browser never POSTs /complete, so
+    // without this the partial recording is never transcribed or scored (the blank "—" scorecard).
+    // Fired on BOTH the manual End Call and onPeerEnded (candidate ended/dropped). Idempotent on
+    // the server and best-effort — a failure here must not block tearing down the local call.
+    if (session?.id && session.interviewer_join_token) {
+      interviewerCompleteInterview(session.id, session.interviewer_join_token).catch(() => {});
+    }
+
+    // Two independent captures have to be released, and both are released here rather
+    // than left to component teardown: unmounting WebRTCRoom also stops its devices, but
+    // only on a later render, so the camera light lingered after the button was pressed.
+    webrtcApiRef.current?.stopMedia();
     recorderRef.current?.stop();
     streamRef.current?.getTracks().forEach((t) => t.stop());
+    // A share left running after the call would keep the browser's "sharing your screen"
+    // bar up over whatever the interviewer does next.
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current = null;
+    setScreenTrack(null);
+    recorderRef.current = null;
+    streamRef.current = null;
+
     setRecording(false);
     setStopped(true);
     if (isFullscreenActive()) exitFullscreen().catch(() => {});
+    // Also what stops the live-speech capture, which is gated on !callEnded.
     setCallEnded(true);
     setTimeout(loadConsolidatedReport, 1000);
   }
 
-  function handleCloseTab() {
-    // A tab opened from a copied interviewer link is not "script-closable", so browsers
-    // (Chrome in particular) silently refuse window.close() for security — only a tab that
-    // JS opened via window.open() can be closed this way. Attempt it anyway (it works when the
-    // tab was script-opened); if we're still here a moment later, switch to a clean "all done"
-    // confirmation instead of leaving what looks like an error. The teardown that matters
-    // (camera/mic/screen-share) already happened when the call ended.
-    window.close();
-    setTimeout(() => setCloseFailed(true), 300);
-  }
-
   function toggleMic() {
-    setMicMuted(webrtcApiRef.current?.toggleMic() ?? false);
+    const muted = webrtcApiRef.current?.toggleMic() ?? false;
+    // The interviewer's voice is captured twice: once by the call, and once by the
+    // audio-only recorder feeding the live transcript. Muting has to reach both, or the
+    // transcript keeps attributing speech to someone the candidate cannot hear.
+    streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+    setMicMuted(muted);
   }
 
   function toggleCamera() {
     setCameraOff(webrtcApiRef.current?.toggleCamera() ?? false);
+  }
+
+  async function toggleScreenShare() {
+    if (screenTrack && screenTrack.readyState === "live") {
+      screenTrack.stop();
+      screenStreamRef.current = null;
+      setScreenTrack(null);
+      return;
+    }
+
+    try {
+      if (!navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error(
+          "Screen sharing is not supported in this browser. Please use Chrome, Edge, or Firefox."
+        );
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw new Error("No video track was found in the screen share.");
+      screenStreamRef.current = stream;
+      setScreenTrack(track);
+      // Also fires for the browser's own "Stop sharing" bar, which is the usual way a share
+      // ends and would otherwise leave the button claiming a share that is already over.
+      track.onended = () => {
+        screenStreamRef.current = null;
+        setScreenTrack(null);
+      };
+    } catch (err) {
+      // Shown rather than swallowed: a silently-dismissed picker looks identical to a
+      // share that started, and the interviewer would carry on talking to a blank panel.
+      let message = "Could not start screen sharing.";
+      if (err instanceof DOMException) {
+        if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+          message = "Screen sharing was cancelled or blocked.";
+        } else if (err.name === "AbortError") {
+          message = "No screen was selected.";
+        } else if (err instanceof Error) {
+          message = err.message;
+        }
+      } else if (err instanceof Error) {
+        message = err.message;
+      }
+      toast({ variant: "error", message });
+    }
+  }
+
+  function toggleFullscreen() {
+    setIsFullscreenOn(webrtcApiRef.current?.toggleFullscreen() ?? false);
+  }
+
+  // Keeps the button's label accurate if fullscreen is exited via Esc rather than the
+  // button itself — isFullscreenOn would otherwise stay stuck on "Exit Fullscreen".
+  useEffect(() => onFullscreenChange(() => setIsFullscreenOn(isFullscreenActive())), []);
+
+  function requestScreenShare() {
+    // Only a prompt on their side, never a share: getDisplayMedia needs a user gesture in
+    // the candidate's own browser, so they still choose what (and whether) to share.
+    webrtcApiRef.current?.requestPeerScreenShare();
+    setScreenShareRequestSent(true);
+    setTimeout(() => setScreenShareRequestSent(false), 3000);
   }
 
   function requestMute() {
@@ -414,7 +789,7 @@ export default function InterviewerCapturePage() {
     try {
       await postJson(`/interviews/${session.id}/send-report`, {
         recipient_email: recipient,
-      });
+      }, { "X-Interviewer-Token": session.interviewer_join_token ?? "" });
       setEmailSent(true);
       toast({ variant: "success", message: `Report dispatched to ${recipient}.` });
     } catch (err) {
@@ -449,6 +824,7 @@ export default function InterviewerCapturePage() {
   }
 
   const latestSentiment = sentimentSamples.length > 0 ? sentimentSamples[0] : null;
+  const criticalSignals = liveSignals.filter((s) => CRITICAL_SIGNAL_TYPES.has(s.signal_type));
 
   return (
     <div className="flex flex-col min-h-screen bg-zinc-50 text-zinc-900 font-sans">
@@ -489,9 +865,9 @@ export default function InterviewerCapturePage() {
 
           {joined && !callEnded && (
             <div className="flex items-center gap-2 px-3 py-1 bg-surface border border-zinc-200 rounded-full text-xs shadow-xs">
-              <span className={`w-2 h-2 rounded-full ${isCandidateGazeFocused ? "bg-emerald-500" : "bg-red-500 animate-ping"}`} />
-              <span className={isCandidateGazeFocused ? "text-emerald-700 text-xs font-semibold" : "text-red-600 text-xs font-bold"}>
-                {isCandidateGazeFocused ? "🟢 Gaze: Focused On Camera" : "🔴 Gaze: Looking Away"}
+              <span className={`w-2 h-2 rounded-full ${GAZE_TONE[candidateGazeStatus].dot}`} />
+              <span className={`text-xs ${GAZE_TONE[candidateGazeStatus].text}`}>
+                {HEADER_GAZE_LABEL[candidateGazeStatus]}
               </span>
             </div>
           )}
@@ -507,7 +883,7 @@ export default function InterviewerCapturePage() {
 
           {callEnded && (
             <button
-              onClick={() => setShowScorecard(true)}
+              onClick={loadConsolidatedReport}
               className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm"
             >
               View Consolidated Scorecard
@@ -531,34 +907,154 @@ export default function InterviewerCapturePage() {
             </div>
 
             <button
-              onClick={() => {
-                requestFullscreen().catch(() => {});
-                setCallStartTime(Date.now());
-                setJoined(true);
-                startRecording();
-              }}
+              onClick={() => setSetupOpen(true)}
               className="w-full py-3.5 px-6 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm shadow-md hover:shadow-lg transition-all transform active:scale-98"
             >
-              Join Meet & Start AI Telemetry
+              Check devices &amp; join
             </button>
           </div>
+
+          {setupOpen && (
+            <DeviceSetupDialog
+              title="Before you join"
+              description="Check how you look and sound, and choose what to turn on. You can change any of this during the interview."
+              joinLabel="Join Meet & Start AI Telemetry"
+              allowScreenShare
+              onCancel={() => setSetupOpen(false)}
+              onJoin={(prefs) => {
+                // Pushed into the control-bar state by hand: this component is already
+                // mounted, so unlike the candidate's recorder it cannot pick these up from
+                // a useState initialiser.
+                setDevicePrefs(prefs);
+                setMicMuted(!prefs.micEnabled);
+                setCameraOff(!prefs.cameraEnabled);
+                setScreenTrack(prefs.screenTrack);
+                if (prefs.screenTrack) {
+                  screenStreamRef.current = new MediaStream([prefs.screenTrack]);
+                  // Re-pointed off the dialog, which is about to unmount.
+                  prefs.screenTrack.onended = () => {
+                    screenStreamRef.current = null;
+                    setScreenTrack(null);
+                  };
+                }
+                setSetupOpen(false);
+
+                // Deliberately NOT auto-fullscreening the whole page here — that swallowed
+                // the AI Questions/Transcript/Sentiment/Signals tabs and decision bar along
+                // with the video, with no way back short of Esc. WebRTCRoom's own fullscreen
+                // button now targets just the video+screenshare area instead.
+                setCallStartTime(Date.now());
+                setJoined(true);
+                startRecording(prefs);
+              }}
+            />
+          )}
         </div>
       ) : (
-        /* Main Command Center Layout */
+        <>
+        {/* Live proctoring alert. Deliberately outside the tab panels: these were only
+            visible inside the Signals tab, and during a live call the interviewer is
+            almost always on AI Questions — so "the candidate is running an AI assistant
+            right now" sat behind a tab nobody was looking at and was first noticed in the
+            post-interview review. Serious signals now interrupt wherever you are. */}
+        {criticalSignals.length > 0 && (
+          <div className="px-4 pt-3 max-w-[1600px] w-full mx-auto">
+            <div className="rounded-xl border-2 border-red-400 bg-red-50 shadow-sm overflow-hidden">
+              <div className="flex items-center justify-between gap-3 px-4 py-2 bg-red-100/70 border-b border-red-200">
+                <span className="flex items-center gap-2 text-sm font-bold text-red-800">
+                  <span className="relative flex h-2.5 w-2.5">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-500 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red-600" />
+                  </span>
+                  Detected during this interview ({criticalSignals.length})
+                </span>
+                <button
+                  onClick={() => setActiveTab("proctoring")}
+                  className="text-[11px] font-bold text-red-700 underline hover:text-red-900 shrink-0"
+                >
+                  Open the full signal feed
+                </button>
+              </div>
+              <ul className="divide-y divide-red-200/70 max-h-32 overflow-y-auto">
+                {criticalSignals
+                  .slice()
+                  .reverse()
+                  .slice(0, 4)
+                  .map((s, i) => (
+                    <li key={i} className="flex items-center justify-between gap-3 px-4 py-1.5 text-xs">
+                      <span className="text-red-900 font-medium">{describeCriticalSignal(s)}</span>
+                      <span className="text-[10px] text-red-500 font-mono shrink-0">
+                        {formatOffset(s.session_offset_ms)}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
+              <p className="px-4 py-1.5 text-[11px] text-red-700 bg-red-100/50 border-t border-red-200">
+                The candidate has been asked on their own screen to close it. Nothing is
+                auto-rejected — raise it in the call, or leave it for review.
+              </p>
+            </div>
+          </div>
+        )}
+        {/* Main Command Center Layout */}
         <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-4 max-w-[1600px] w-full mx-auto">
           {/* Left Column: Two-Part Video/Screenshare & Active Question / Then-and-There Decision */}
           <div className="lg:col-span-7 flex flex-col gap-3">
-            <div className="relative w-full h-[450px] bg-surface rounded-xl overflow-hidden border border-zinc-200 shadow-sm p-1.5">
+            <div className="relative w-full h-[450px] bg-white rounded-xl overflow-hidden border border-zinc-200 shadow-sm p-1.5">
+              {/* Alert toasts, over the call itself. Placed here rather than at the edge of
+                  the page on purpose: during an interview the interviewer is watching the
+                  candidate, and anything outside this box goes unread until afterwards. */}
+              {alertToasts.length > 0 && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 w-[min(32rem,92%)] space-y-2 pointer-events-none">
+                  {alertToasts.map((toast) => (
+                    <div
+                      key={toast.key}
+                      className="pointer-events-auto flex items-start gap-2.5 rounded-xl border border-red-700 bg-red-600 px-3.5 py-2.5 text-white shadow-2xl ring-2 ring-red-500/40"
+                    >
+                      <span className="relative flex h-2.5 w-2.5 mt-1 shrink-0">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-white" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-red-100">
+                          External tool detected
+                        </p>
+                        <p className="text-xs font-semibold leading-snug break-words">{toast.text}</p>
+                      </div>
+                      <button
+                        onClick={() =>
+                          setAlertToasts((prev) => prev.filter((t) => t.key !== toast.key))
+                        }
+                        aria-label="Dismiss"
+                        className="shrink-0 text-red-100 hover:text-white text-sm font-bold leading-none px-1"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {!callEnded ? (
                 <WebRTCRoom
                   sessionId={session.id}
                   token={session.interviewer_join_token ?? ""}
                   role="interviewer"
                   iceServers={session.ice_servers}
+                  extraVideoTrack={screenTrack}
+                  initialCameraEnabled={devicePrefs.cameraEnabled}
+                  initialMicEnabled={devicePrefs.micEnabled}
+                  // Takes the self-view tile off the candidate's video while the camera is
+                  // off, which is most of a typical interview.
+                  localCameraOff={cameraOff}
                   enableEyeTracking={true}
-                  onGazeChange={(focused, isTeleprompter) => {
-                    setIsCandidateGazeFocused(focused);
-                    if (isTeleprompter !== undefined) setIsTeleprompterReading(isTeleprompter);
+                  onGazeChange={(focused, isTeleprompter, status) => {
+                    // Same fallback as WebRTCRoom's own handler: if a caller ever omits the
+                    // status, land on a sensible state rather than leaving the pill frozen
+                    // on whatever it last showed.
+                    setCandidateGazeStatus(
+                      status ??
+                        (isTeleprompter ? "teleprompter_reading" : focused ? "focused" : "turned_away")
+                    );
                   }}
                   onApiReady={(api) => {
                     webrtcApiRef.current = api;
@@ -573,6 +1069,39 @@ export default function InterviewerCapturePage() {
                 </div>
               )}
             </div>
+
+            {/* Live follow-ups when no question is active — driven purely by the candidate's answer.
+                Click one to promote it to the Active Question. */}
+            {!activeQuestion && activeEvaluation?.mode === "freeform" && (
+              <div className="bg-surface border border-zinc-200 rounded-xl p-4 space-y-2 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700">
+                    💡 Live Follow-ups
+                  </span>
+                  {evaluatingAnswer && (
+                    <span className="text-[11px] text-zinc-400 italic">reading answer…</span>
+                  )}
+                </div>
+                {activeEvaluation.hr_summary && (
+                  <p className="text-[11px] text-zinc-600 leading-relaxed">
+                    <strong className="text-zinc-700">They said:</strong> {activeEvaluation.hr_summary}
+                  </p>
+                )}
+                <div className="space-y-1">
+                  {activeEvaluation.suggested_followups.map((f, i) => (
+                    <button
+                      key={i}
+                      onClick={() => askFollowup(f)}
+                      title="Click to ask this as the next question"
+                      className="w-full text-left px-2 py-1.5 rounded-md bg-indigo-50/70 hover:bg-indigo-100 border border-indigo-200 hover:border-indigo-400 text-[11px] text-indigo-900 transition-all flex items-start gap-1.5"
+                    >
+                      <span className="font-bold text-indigo-500">{i + 1}.</span>
+                      <span>{f}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Active Question & "Then and There" Instant Decision Bar */}
             {activeQuestion && (
@@ -589,7 +1118,7 @@ export default function InterviewerCapturePage() {
                     >
                       {evaluatingAnswer ? "Evaluating…" : "⚡ Evaluate Answer"}
                     </button>
-                    {activeEvaluation && (
+                    {activeEvaluation && activeEvaluation.accuracy_score != null && (
                       <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 shadow-2xs">
                         Accuracy: {activeEvaluation.accuracy_score.toFixed(0)}/100
                       </span>
@@ -618,11 +1147,23 @@ export default function InterviewerCapturePage() {
                   })}
                 </div>
 
-                {/* Adaptive Follow-up Prompt */}
-                {activeEvaluation?.suggested_followup && (
-                  <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900">
-                    <strong className="text-indigo-700 font-bold">💡 Suggested Follow-up: </strong>
-                    {activeEvaluation.suggested_followup}
+                {/* Adaptive Follow-ups — click one to make it the Active Question */}
+                {activeEvaluation && activeEvaluation.suggested_followups.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900 space-y-1.5">
+                    <strong className="text-indigo-700 font-bold">💡 Suggested Follow-ups</strong>
+                    <div className="space-y-1">
+                      {activeEvaluation.suggested_followups.map((f, i) => (
+                        <button
+                          key={i}
+                          onClick={() => askFollowup(f)}
+                          title="Click to ask this as the next question"
+                          className="w-full text-left px-2 py-1.5 rounded-md bg-white/70 hover:bg-white border border-indigo-200 hover:border-indigo-400 transition-all flex items-start gap-1.5"
+                        >
+                          <span className="font-bold text-indigo-500">{i + 1}.</span>
+                          <span>{f}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -653,8 +1194,29 @@ export default function InterviewerCapturePage() {
               </div>
             )}
 
-            {/* In-Call Action Toolbar */}
-            <div className="flex flex-wrap items-center justify-between bg-surface border border-zinc-200 rounded-xl p-2.5 gap-2 shadow-xs">
+            {/* In-Call Action Toolbar — gone once the call is over. Leaving it up implied
+                the call was still live, and "Start Audio Record" would genuinely re-open
+                the microphone after the interview had ended. */}
+            {callEnded ? (
+              <div className="bg-white border border-zinc-200 rounded-xl p-4 shadow-xs space-y-3">
+                <p className="text-sm font-semibold text-emerald-700 flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                  Interview ended — camera, microphone and recording are all off.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={loadConsolidatedReport}
+                    className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-2xs"
+                  >
+                    View Consolidated Scorecard
+                  </button>
+                  <span className="text-xs text-zinc-500">
+                    You can close this tab when you&apos;re done — nothing is still recording.
+                  </span>
+                </div>
+              </div>
+            ) : (
+            <div className="flex flex-wrap items-center justify-between bg-white border border-zinc-200 rounded-xl p-2.5 gap-2 shadow-xs">
               <div className="flex items-center gap-2">
                 <button
                   onClick={toggleMic}
@@ -673,10 +1235,36 @@ export default function InterviewerCapturePage() {
                   {cameraOff ? "Turn Camera On" : "Turn Camera Off"}
                 </button>
                 <button
+                  onClick={toggleScreenShare}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                    screenTrack
+                      ? "bg-blue-50 border-blue-200 text-blue-700"
+                      : "bg-zinc-50 border-zinc-200 text-zinc-700 hover:bg-zinc-100"
+                  }`}
+                  title="Shares your own screen with the candidate"
+                >
+                  {screenTrack ? "🖥️ Sharing — Stop" : "🖥️ Share My Screen"}
+                </button>
+                <button
                   onClick={requestMute}
                   className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-zinc-50 border border-zinc-200 hover:bg-zinc-100 text-zinc-700 transition-all"
                 >
                   {muteRequestSent ? "✓ Request Sent" : "Ask Candidate to Mute"}
+                </button>
+                <button
+                  onClick={requestScreenShare}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-zinc-50 border border-zinc-200 hover:bg-zinc-100 text-zinc-700 transition-all"
+                  title="Prompts the candidate to share their screen — they choose what to share"
+                >
+                  {screenShareRequestSent ? "✓ Request Sent" : "🖥️ Ask to Share Screen"}
+                </button>
+                <button
+                  onClick={toggleFullscreen}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
+                    isFullscreenOn ? "bg-blue-50 border-blue-200 text-blue-700" : "bg-zinc-50 border-zinc-200 text-zinc-700 hover:bg-zinc-100"
+                  }`}
+                >
+                  {isFullscreenOn ? "⛶ Exit Fullscreen" : "⛶ Fullscreen"}
                 </button>
               </div>
 
@@ -688,7 +1276,10 @@ export default function InterviewerCapturePage() {
                   </span>
                 ) : (
                   <button
-                    onClick={startRecording}
+                    // Wrapped, not passed by reference: startRecording's first parameter is
+                    // now the device prefs, and React would hand it the click event —
+                    // whose micEnabled is undefined, which would restart the recorder muted.
+                    onClick={() => startRecording()}
                     className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-2xs"
                   >
                     Start Audio Record
@@ -702,8 +1293,16 @@ export default function InterviewerCapturePage() {
                 </button>
               </div>
             </div>
+            )}
 
-            {micError && <p className="text-xs text-red-600 bg-red-50 p-2 rounded border border-red-200">{micError}</p>}
+            {micError && !callEnded && (
+              <p className="text-xs text-red-600 bg-red-50 p-2 rounded border border-red-200">{micError}</p>
+            )}
+            {recordingWarning && !callEnded && (
+              <p className="text-xs text-amber-700 bg-amber-50 p-2 rounded border border-amber-200">
+                {recordingWarning}
+              </p>
+            )}
           </div>
 
           {/* Right Column: AI Intelligence & Live Telemetry Tabs */}
@@ -737,10 +1336,19 @@ export default function InterviewerCapturePage() {
               <button
                 onClick={() => setActiveTab("proctoring")}
                 className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all ${
-                  activeTab === "proctoring" ? "bg-surface text-blue-700 shadow-xs border border-zinc-200/60" : "text-zinc-600 hover:text-zinc-900"
+                  activeTab === "proctoring"
+                    ? "bg-white text-blue-700 shadow-xs border border-zinc-200/60"
+                    : criticalSignals.length > 0
+                    ? "text-red-700 font-bold"
+                    : "text-zinc-600 hover:text-zinc-900"
                 }`}
               >
                 🛡️ Signals ({liveSignals.length})
+                {criticalSignals.length > 0 && (
+                  <span className="ml-1 px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold align-middle">
+                    {criticalSignals.length}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setActiveTab("evaluation")}
@@ -759,7 +1367,15 @@ export default function InterviewerCapturePage() {
                 <div className="bg-surface border border-zinc-200 rounded-xl p-3.5 space-y-3 h-[450px] overflow-y-auto shadow-xs">
                   <div className="flex items-center justify-between border-b border-zinc-100 pb-2">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-700">GPT-Suggested Question Bank</h3>
-                    <span className="text-[10px] text-zinc-500 font-mono">Tailored to Resume & JD</span>
+                    <button
+                      type="button"
+                      onClick={() => loadSuggestedQuestions(true)}
+                      disabled={refreshingQuestions}
+                      title="Generate a fresh set of suggested questions"
+                      className="text-[10px] font-semibold px-2 py-1 rounded-md border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
+                    >
+                      {refreshingQuestions ? "Refreshing…" : "↻ Refresh"}
+                    </button>
                   </div>
 
                   <div className="space-y-2">
@@ -827,6 +1443,7 @@ export default function InterviewerCapturePage() {
                   <LiveTranscriptFeed
                     items={allTranscripts}
                     interviewerCapturing={interviewerCapturing}
+                    interims={realtimeInterims}
                     className="h-[390px]"
                   />
                   {/* Quick Speech / Utterance Entry Bar */}
@@ -930,13 +1547,9 @@ export default function InterviewerCapturePage() {
                   <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3 space-y-1">
                     <span className="text-[11px] uppercase font-bold text-zinc-500">Candidate Eye & Gaze Motion</span>
                     <div className="flex items-center gap-2 mt-1">
-                      <span className={`w-3 h-3 rounded-full ${isTeleprompterReading ? "bg-purple-600" : isCandidateGazeFocused ? "bg-emerald-500" : "bg-red-500"}`} />
+                      <span className={`w-3 h-3 rounded-full ${GAZE_TONE[candidateGazeStatus].dot}`} />
                       <span className="text-xs font-semibold text-zinc-800">
-                        {isTeleprompterReading
-                          ? "⚠️ Teleprompter Script Reading Detected (Horizontal scanning)"
-                          : isCandidateGazeFocused
-                          ? "🟢 Candidate looking at camera / screen (Focused)"
-                          : "🔴 Candidate gaze turned away from camera (Looking Away)"}
+                        {TELEMETRY_GAZE_LABEL[candidateGazeStatus]}
                       </span>
                     </div>
                   </div>
@@ -1019,6 +1632,7 @@ export default function InterviewerCapturePage() {
             </div>
           </div>
         </main>
+        </>
       )}
 
       {/* Post-Meeting Consolidated Scorecard Modal */}
@@ -1030,7 +1644,10 @@ export default function InterviewerCapturePage() {
                 <h2 className="text-lg font-bold text-zinc-900 flex items-center gap-2">
                   📊 Consolidated Evaluation Scorecard
                 </h2>
-                <p className="text-xs text-zinc-500">Candidate: {session.candidate_name}</p>
+                <p className="text-xs text-zinc-500">
+                  Candidate: {session.candidate_name}
+                  {session.job_title ? ` · Role: ${session.job_title}` : ""}
+                </p>
               </div>
               <button
                 onClick={() => setShowScorecard(false)}
@@ -1040,47 +1657,186 @@ export default function InterviewerCapturePage() {
               </button>
             </div>
 
-            {/* Scorecard Summary Metrics */}
-            <div className="grid grid-cols-3 gap-3 text-center">
+            {/* Scorecard Summary Metrics — real values only; honest states when data is absent. */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-center">
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
-                <span className="text-[11px] font-bold text-zinc-500 uppercase">AI Fit Score</span>
-                <p className="text-xl font-extrabold text-blue-600 mt-0.5">
-                  {consolidatedReport?.fit_score != null ? `${Number(consolidatedReport.fit_score).toFixed(0)}/100` : "85/100"}
+                <span className="text-[11px] font-bold text-zinc-500 uppercase">Interview Score</span>
+                {consolidatedReport?.interview_qa_score != null ? (
+                  <>
+                    <p className="text-xl font-extrabold text-blue-600 mt-0.5">
+                      {Number(consolidatedReport.interview_qa_score).toFixed(0)}/100
+                    </p>
+                    {consolidatedReport?.transcript_status === "pending" ? (
+                      // A score is shown, but it's the interim live-eval average — the AI score is
+                      // still being computed in the background and will replace it automatically.
+                      <span className="text-[10px] text-amber-600 font-semibold animate-pulse">
+                        ⏳ AI scoring… (interim shown)
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-zinc-400">
+                        {Number(consolidatedReport.evaluated_questions_count ?? 0)} answer
+                        {Number(consolidatedReport.evaluated_questions_count ?? 0) === 1 ? "" : "s"} scored
+                      </span>
+                    )}
+                  </>
+                ) : consolidatedReport?.transcript_status === "pending" ? (
+                  // No score yet at all — transcription + AI scoring runs for ~30-60s after the call
+                  // ends. Make it obvious the score is coming, not missing.
+                  <>
+                    <p className="text-base font-extrabold text-amber-600 mt-0.5 animate-pulse">⏳ Scoring…</p>
+                    <span className="text-[10px] text-zinc-400">AI score in progress</span>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-xl font-extrabold text-zinc-400 mt-0.5">—</p>
+                    <span className="text-[10px] text-zinc-400">
+                      {consolidatedReport?.transcript_status === "failed"
+                        ? "Scoring unavailable"
+                        : "No answers evaluated"}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
+                <span className="text-[11px] font-bold text-zinc-500 uppercase">AI Fit (Resume)</span>
+                <p className={`text-xl font-extrabold mt-0.5 ${consolidatedReport?.fit_score != null ? "text-zinc-700" : "text-zinc-400"}`}>
+                  {consolidatedReport?.fit_score != null ? `${Number(consolidatedReport.fit_score).toFixed(0)}/100` : "Not scored"}
                 </p>
               </div>
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
-                <span className="text-[11px] font-bold text-zinc-500 uppercase">Proctoring Rating</span>
-                <p className="text-xl font-extrabold text-emerald-600 mt-0.5">
-                  {consolidatedReport?.integrity_score != null ? `${Number(consolidatedReport.integrity_score).toFixed(0)}/100` : "Clean (100)"}
-                </p>
+                <span className="text-[11px] font-bold text-zinc-500 uppercase">Proctoring</span>
+                {consolidatedReport?.integrity_score != null ? (() => {
+                  // Integrity score: 100 = clean, 0 = heavily flagged. Colour by band so a low
+                  // (flagged) score actually LOOKS alarming instead of a misleading green.
+                  // Bands mirror the backend: needs_review when < 85 (compute_integrity_score).
+                  const s = Number(consolidatedReport.integrity_score);
+                  const { color, label } =
+                    s >= 85 ? { color: "text-emerald-600", label: "Clean" }
+                    : s >= 60 ? { color: "text-amber-600", label: "Some flags" }
+                    : { color: "text-red-600", label: "Needs review" };
+                  return (
+                    <>
+                      <p className={`text-xl font-extrabold mt-0.5 ${color}`}>{s.toFixed(0)}/100</p>
+                      <span className={`text-[10px] font-semibold ${color}`}>{label}</span>
+                    </>
+                  );
+                })() : (
+                  <p className="text-xl font-extrabold mt-0.5 text-zinc-400">Pending</p>
+                )}
               </div>
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
                 <span className="text-[11px] font-bold text-zinc-500 uppercase">Interviewer Read</span>
-                <p className="text-xl font-extrabold text-purple-600 capitalize mt-0.5">
-                  {decision || "Proceed"}
+                <p className={`text-xl font-extrabold capitalize mt-0.5 ${decision ? "text-purple-600" : "text-zinc-400"}`}>
+                  {decision || "Pending"}
                 </p>
               </div>
             </div>
 
+            {/* AI Interview Evaluation (advisory, algorithm v1) — Knowledge and Articulation shown
+                separately (so a reviewer sees "strong knowledge, weak articulation" directly), plus
+                assessment confidence, mismatch flags, and the advisory lean. The score math is done
+                server-side in code; the model only supplied per-question evidence. A human decides. */}
+            {consolidatedReport?.interview_score_source === "auto" && (() => {
+              const k = consolidatedReport?.interview_knowledge as number | null | undefined;
+              const a = consolidatedReport?.interview_articulation as number | null | undefined;
+              const lean = (consolidatedReport?.interview_lean ?? consolidatedReport?.interview_recommendation) as string | undefined;
+              const confidence = consolidatedReport?.interview_confidence as string | undefined;
+              const confReasons = (consolidatedReport?.interview_confidence_reasons ?? []) as string[];
+              const flags = (consolidatedReport?.interview_flags ?? []) as { type?: string; evidence?: string }[];
+              const summary = consolidatedReport?.interview_summary as string | undefined;
+              const needsReview = typeof lean === "string" && lean.toLowerCase().includes("review");
+              const confColor =
+                confidence === "high" ? "text-emerald-600" : confidence === "medium" ? "text-amber-600" : "text-red-600";
+              return (
+                <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-zinc-700 uppercase">AI Interview Evaluation</h4>
+                    <span className="text-[10px] text-zinc-400">Advisory · a human decides</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-surface border border-zinc-200 rounded-lg p-2 text-center">
+                      <span className="text-[10px] font-bold text-zinc-500 uppercase">Knowledge (K)</span>
+                      <p className={`text-base font-extrabold mt-0.5 ${k != null ? "text-blue-600" : "text-zinc-400"}`}>
+                        {k != null ? `${Number(k).toFixed(0)}/100` : "—"}
+                      </p>
+                    </div>
+                    <div className="bg-surface border border-zinc-200 rounded-lg p-2 text-center">
+                      <span className="text-[10px] font-bold text-zinc-500 uppercase">Articulation (A)</span>
+                      <p className={`text-base font-extrabold mt-0.5 ${a != null ? "text-indigo-600" : "text-zinc-400"}`}>
+                        {a != null ? `${Number(a).toFixed(0)}/100` : "—"}
+                      </p>
+                    </div>
+                  </div>
+                  {lean && (
+                    <p className="text-xs">
+                      <span className="font-bold text-zinc-700">Advisory lean: </span>
+                      <span className={needsReview ? "font-semibold text-amber-700" : "text-zinc-900"}>{lean}</span>
+                    </p>
+                  )}
+                  {confidence && (
+                    <p className="text-xs">
+                      <span className="font-bold text-zinc-700">Assessment confidence: </span>
+                      <span className={`font-semibold capitalize ${confColor}`}>{confidence}</span>
+                      {confReasons.length > 0 && (
+                        <span className="text-zinc-500"> · {confReasons.join("; ")}</span>
+                      )}
+                    </p>
+                  )}
+                  {flags.length > 0 && (
+                    <div className="text-xs space-y-1">
+                      <span className="font-bold text-amber-700">Flags (override the score-based lean)</span>
+                      <ul className="list-disc ml-4 text-zinc-800">
+                        {flags.map((f, i) => (
+                          <li key={i}>
+                            <span className="font-semibold capitalize">{(f.type ?? "").replace(/_/g, " ")}</span>
+                            {f.evidence ? ` — ${f.evidence}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {summary && <p className="text-xs text-zinc-800 whitespace-pre-wrap">{summary}</p>}
+                </div>
+              );
+            })()}
+
             {/* Question Accuracy Scorecard */}
             {ratedQuestions.length > 0 && (
               <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-4 space-y-2.5">
-                <h4 className="text-xs font-bold text-zinc-700 uppercase">AI-Evaluated Question Scorecard</h4>
+                <h4 className="text-xs font-bold text-zinc-700 uppercase">Per-Question Scorecard</h4>
                 <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                  {ratedQuestions.map((rq, idx) => (
-                    <div key={idx} className="p-2.5 rounded-lg bg-surface border border-zinc-200 text-xs flex items-start justify-between gap-3 shadow-2xs">
-                      <div className="space-y-0.5">
-                        <p className="font-bold text-zinc-900">{rq.question_text}</p>
-                        {rq.concepts_covered?.length > 0 && (
-                          <p className="text-[11px] text-emerald-700 font-medium">Covered: {rq.concepts_covered.join(", ")}</p>
-                        )}
+                  {ratedQuestions.map((rq, idx) => {
+                    // Two independent signals — keep them visually distinct so they never look like
+                    // a contradiction: the AI's accuracy score vs the interviewer's own rating.
+                    // They legitimately disagree (AI judges the answer; the interviewer decides
+                    // whether to probe further).
+                    const ratingTone =
+                      rq.rating === "strong_pass" ? "text-emerald-700"
+                      : rq.rating === "needs_followup" ? "text-amber-700"
+                      : "text-red-700";
+                    return (
+                      <div key={idx} className="p-2.5 rounded-lg bg-surface border border-zinc-200 text-xs flex items-start justify-between gap-3 shadow-2xs">
+                        <div className="space-y-0.5">
+                          <p className="font-bold text-zinc-900">{rq.question_text}</p>
+                          {rq.concepts_covered?.length > 0 && (
+                            <p className="text-[11px] text-emerald-700 font-medium">Covered: {rq.concepts_covered.join(", ")}</p>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0 space-y-1">
+                          <div>
+                            <span className="font-bold text-blue-600">
+                              {rq.accuracy_score != null ? `${rq.accuracy_score.toFixed(0)}/100` : "—"}
+                            </span>
+                            <span className="block text-[9px] text-zinc-400 uppercase tracking-wide">AI accuracy</span>
+                          </div>
+                          <div>
+                            <span className={`block text-[10px] font-semibold capitalize ${ratingTone}`}>{rq.rating.replace("_", " ")}</span>
+                            <span className="block text-[9px] text-zinc-400 uppercase tracking-wide">Interviewer</span>
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-right shrink-0">
-                        <span className="font-bold text-blue-600">{rq.accuracy_score?.toFixed(0) ?? 85}/100</span>
-                        <span className="block text-[10px] text-zinc-500 capitalize">{rq.rating.replace("_", " ")}</span>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1124,14 +1880,13 @@ export default function InterviewerCapturePage() {
 
             {/* Action Bar */}
             <div className="flex items-center justify-between pt-2 gap-2">
-              <a
-                href={`${BASE_URL}/interviews/${session.id}/consolidated-report/pdf`}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onClick={downloadReportPdf}
                 className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-semibold text-xs rounded-lg border border-zinc-200 flex items-center gap-1.5 shadow-2xs"
               >
                 📄 Download PDF Evaluation Report
-              </a>
+              </button>
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setShowScorecard(false)}
@@ -1139,21 +1894,9 @@ export default function InterviewerCapturePage() {
                 >
                   Close
                 </button>
-                {closeFailed ? (
-                  <div className="flex items-center gap-1.5 text-emerald-700 max-w-[260px] text-right">
-                    <span className="text-sm leading-none">✓</span>
-                    <p className="text-xs font-semibold">
-                      All done — this evaluation is saved. You can safely close this tab now.
-                    </p>
-                  </div>
-                ) : (
-                  <button
-                    onClick={handleCloseTab}
-                    className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg shadow-xs"
-                  >
-                    Finish & Close Tab
-                  </button>
-                )}
+                <span className="text-xs font-semibold text-emerald-700 self-center max-w-[260px] text-right">
+                  ✓ All done — this evaluation is saved. You can close this tab when finished.
+                </span>
               </div>
             </div>
           </div>

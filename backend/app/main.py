@@ -57,10 +57,23 @@ def on_startup():
     try:
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS qa_evaluations JSONB DEFAULT '[]'::jsonb;"))
+            conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS job_title VARCHAR;"))
+            conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS interview_ai_evaluation JSONB;"))
+            conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS live_transcript_snapshot JSONB;"))
+            conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS last_candidate_activity_at TIMESTAMPTZ;"))
+            conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN IF NOT EXISTS finalized_reason VARCHAR;"))
             conn.execute(text("ALTER TABLE identity_checks ADD COLUMN IF NOT EXISTS voice_enrollment_path VARCHAR;"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'voice_mismatch'"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'ai_extension_detected'"))
             conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'teleprompter_reading'"))
+            conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'proctoring_tamper_detected'"))
+            conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'screen_share_never'"))
+            conn.execute(text("ALTER TYPE signaltype ADD VALUE IF NOT EXISTS 'sustained_downward_gaze'"))
+            # Integer -> double so a minimum of 1.5 years can be stored. Widening only:
+            # every existing whole-number threshold survives the cast unchanged.
+            conn.execute(text(
+                "ALTER TABLE jobs ALTER COLUMN min_years_experience TYPE DOUBLE PRECISION"
+            ))
             
             # Phase 1 & 3 Job and Candidate columns
             conn.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS weight_communication FLOAT DEFAULT 0.0;"))
@@ -78,6 +91,7 @@ def on_startup():
             conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS skills_breakdown JSONB;"))
             conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS profession_fit JSONB;"))
             conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS campus_metadata JSONB;"))
+            conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS experience_analysis JSONB;"))
     except Exception as exc:
         logger.debug("PostgreSQL startup migration notice: %s", exc)
 
@@ -85,6 +99,10 @@ def on_startup():
     db = SessionLocal()
     sqlite_cols = [
         ("interview_sessions", "qa_evaluations", "JSON DEFAULT '[]'"),
+        ("interview_sessions", "job_title", "VARCHAR"),
+        ("interview_sessions", "live_transcript_snapshot", "JSON"),
+        ("interview_sessions", "last_candidate_activity_at", "TIMESTAMP"),
+        ("interview_sessions", "finalized_reason", "VARCHAR"),
         ("identity_checks", "voice_enrollment_path", "VARCHAR"),
         ("jobs", "weight_communication", "FLOAT DEFAULT 0.0"),
         ("jobs", "core_skills", "JSON DEFAULT '[]'"),
@@ -100,6 +118,7 @@ def on_startup():
         ("candidates", "skills_breakdown", "JSON"),
         ("candidates", "profession_fit", "JSON"),
         ("candidates", "campus_metadata", "JSON"),
+        ("candidates", "experience_analysis", "JSON"),
     ]
     for table, col, col_type in sqlite_cols:
         try:
@@ -152,6 +171,89 @@ async def _stop_retention_sweeper():
         _retention_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await _retention_task
+
+
+_abandonment_task: asyncio.Task | None = None
+
+
+@app.on_event("startup")
+async def _start_abandonment_sweeper():
+    """Finalizes + scores interviews that were abandoned mid-call — the candidate's laptop died (or
+    browser closed) so their page never POSTed /complete, leaving the session stuck in_progress with
+    an unprocessed partial recording. Without this, those interviews are never scored (the blank
+    "—" scorecard). Runs in-process on the single uvicorn worker, same model as the retention
+    sweeper above; disable via INTERVIEW_ABANDON_SWEEP_ENABLED. Registered after on_startup so the
+    new columns exist before the first sweep."""
+    if not settings.interview_abandon_sweep_enabled:
+        return
+    global _abandonment_task
+    _abandonment_task = asyncio.create_task(_abandonment_sweep_loop())
+
+
+async def _abandonment_sweep_loop():
+    interval_seconds = max(10, settings.interview_abandon_sweep_interval_seconds)
+    while True:
+        try:
+            await run_in_threadpool(_run_abandonment_sweep_once)
+        except Exception:  # noqa: BLE001 - a failed cycle must never kill the recurring loop
+            logger.exception("abandonment sweep cycle failed")
+        await asyncio.sleep(interval_seconds)
+
+
+def _run_abandonment_sweep_once():
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import func
+
+    from app.api.v1.interviews import (
+        _finalize_session_core,
+        _persist_live_snapshot,
+        _process_recordings_and_save,
+    )
+    from app.models.interview import InterviewSession, SessionStatus
+
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        minutes=max(1, settings.interview_abandon_after_minutes)
+    )
+    db = SessionLocal()
+    try:
+        stale = (
+            db.query(InterviewSession)
+            .filter(InterviewSession.status == SessionStatus.in_progress)
+            .filter(
+                func.coalesce(
+                    InterviewSession.last_candidate_activity_at,
+                    InterviewSession.created_at,
+                )
+                < cutoff
+            )
+            .all()
+        )
+        for session in stale:
+            # Only sweep sessions that actually have something to score.
+            if not (session.recording_file_path or session.live_transcript_snapshot):
+                continue
+            try:
+                # Flush the latest live buffer (separate DB session) then re-read it here.
+                _persist_live_snapshot(str(session.id), force=True)
+                db.refresh(session)
+                if _finalize_session_core(session, db, reason="auto_timeout"):
+                    # Called directly (not via BackgroundTasks) — we're already off the event
+                    # loop in a threadpool worker, and it opens its own DB session.
+                    _process_recordings_and_save(session.id)
+                logger.info("Abandonment watchdog finalized session %s", session.id)
+            except Exception:  # noqa: BLE001 - one bad session must not stop the sweep
+                logger.exception("Abandonment finalize failed for session %s", session.id)
+    finally:
+        db.close()
+
+
+@app.on_event("shutdown")
+async def _stop_abandonment_sweeper():
+    if _abandonment_task is not None:
+        _abandonment_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _abandonment_task
 
 
 def _bootstrap_initial_admin():
