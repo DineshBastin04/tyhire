@@ -396,6 +396,23 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-28 — Job form: explain the "Require desktop probe" setting so HR doesn't strand candidates
+- **What:** The job form's "Desktop integrity monitor → Require the desktop probe" checkbox had no
+  explanation. A job created with it ON silently blocks every candidate on that role at the
+  "Waiting for the desktop monitor…" screen (`POST /start` returns 409 until the probe — a Node.js
+  CLI script — checks in), while the interviewer panel and standalone (job-less) interviews are
+  unaffected. Added a plain-English help paragraph under the checkbox explaining what it does, that
+  most candidates can't run it (needs dev tools / admin rights), that it blocks them on the start
+  screen, and that camera-based proctoring works either way — so it's for controlled in-house setups
+  only. (Also turned the flag OFF on the existing "Ai developer" job via the HR UI; the model/schema/
+  form already default it to `False`, so new jobs are unaffected.)
+- **Why:** HR had no way to know this per-job opt-in would strand candidates; the setting read as a
+  harmless toggle. No code bug — it was working as designed, just undocumented in the UI.
+- **Files:** `frontend/src/components/JobForm.tsx` (help text under the probe checkbox).
+- **Verification:** On this host `.tsx` needs a `docker compose restart frontend`; after restart the
+  help text renders under the checkbox. Confirmed the "Ai developer" job now has
+  `require_desktop_probe = false` in the DB, so its candidates can start normally.
+
 ### 2026-11-28 — API security: role-specific response schemas + authorize interviewer endpoints; request validation
 - **What (Phase 1 — security):** (1) Split the over-exposing `SessionOut` — it carried BOTH role
   tokens, `video_room_token`, all transcripts, recording paths, `candidate_ip` and every analysis

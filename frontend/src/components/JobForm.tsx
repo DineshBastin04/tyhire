@@ -853,6 +853,15 @@ export default function JobForm({
           />
           Require the desktop probe (background-app/external-display monitor) before candidate can start
         </label>
+        <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
+          Leave this <strong>off</strong> for normal candidates. When on, the candidate must install
+          and run a small monitoring app on their own computer <em>before</em> they can start the
+          interview — it watches for cheating tools (ChatGPT, remote-control apps, etc.) and extra
+          monitors that the browser can&apos;t see. Most candidates can&apos;t run it (it needs
+          developer tools / admin rights), so turning it on will <strong>block them on the start
+          screen</strong>. Camera-based proctoring — gaze, second face, tab-switching — works either
+          way, so only turn this on for a controlled in-house setup.
+        </p>
       </Field>
 
       <Field label="Screening strictness">
