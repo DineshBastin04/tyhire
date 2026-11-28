@@ -1292,6 +1292,21 @@ def _process_recordings_and_save(session_id: uuid.UUID):
             if not (session.transcript or "").strip():
                 session.transcript = "No transcript could be recovered for this session."
 
+        # Flush the headline score + terminal transcript_status NOW, before the slow voice-tone and
+        # facial-affect analysis below. Those two don't feed the Interview Score, but they used to
+        # gate it: the scorecard polls while transcript_status == "pending", and the single commit
+        # at the end of this task only happened after affect analysis finished — so the "Scoring in
+        # progress" indicator lingered for the whole (unrelated) affect pass even though scoring was
+        # already done. Committing here resolves the indicator as soon as the score exists; the final
+        # commit still persists the affect signals. Best-effort — a failure here must not abort the
+        # affect analysis, and because the score is now durably saved, a later crash can't revert it.
+        try:
+            db.add(session)
+            db.commit()
+        except Exception as exc:  # noqa: BLE001 - don't let the early flush break the rest
+            logger.warning("Early score flush failed for session %s: %s", session.id, exc)
+            db.rollback()
+
         # Voice-tone and facial-affect analysis do NOT depend on the transcript text — voice
         # tone reads only the extracted audio WAV, and facial affect reads video frames
         # straight from the recording. They used to run inside the transcript-done branch
