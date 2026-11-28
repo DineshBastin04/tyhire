@@ -396,6 +396,25 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-28 — Fix: muting the interviewer mic didn't stop live transcription
+- **What:** Muting the interviewer's mic stopped the WebRTC call and the audio-only recorder, but the
+  **live transcription kept capturing and transcribing** — because `useRealtimeTranscribe` (and the
+  `useLiveSpeech` chunk fallback) each open their OWN `getUserMedia` stream, independent of the call
+  and recorder, and `toggleMic` never reached them. Added a `muted` prop to both hooks: it's held in
+  a ref (so toggling mute never tears down / reconnects the transcription socket), disables that
+  hook's own mic track, and — for the realtime path — skips sending PCM frames entirely while muted.
+  The interviewer page now forwards `micMuted` into both hooks.
+- **Why:** A muted interviewer was still being transcribed, so the live transcript (and the scoring
+  that reads from it) attributed speech the candidate never heard.
+- **Files:** `frontend/src/lib/useRealtimeTranscribe.ts`, `frontend/src/lib/useLiveSpeech.ts`
+  (new `muted` prop + ref + track toggle / send-skip), `frontend/src/app/interview/interviewer/[token]/page.tsx`
+  (pass `muted: micMuted`; updated the toggleMic comment to list all capture paths).
+- **Note:** the candidate page uses the same two hooks; they now accept `muted` too, so the candidate
+  side can be wired the same way if candidate-mute should also pause transcription (not done here —
+  the reported bug was the interviewer).
+- **Verification:** frontend recompiles clean, interviewer page mounts with no app errors. Live
+  mute→transcription-stops behavior to confirm in a real call (needs mic).
+
 ### 2026-11-28 — Rename "Proctoring"/"Integrity" to "Cheating Risk" everywhere (plain English, inverted)
 - **What:** The consolidated scorecard's "Proctoring" tile showed the raw `integrity_score`
   (100 = clean, 0 = flagged) under a jargon label HR didn't understand. Relabeled it **"Cheating

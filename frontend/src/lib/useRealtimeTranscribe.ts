@@ -39,6 +39,10 @@ interface UseRealtimeTranscribeArgs {
   /** Interviewer only: fires when a candidate turn is finalized, with the answer text — used to run
    * answer evaluation / follow-up generation instantly instead of on the poll debounce. */
   onCandidateTurn?: (text: string) => void;
+  /** When true, stop streaming this side's mic to the transcriber. This hook captures its OWN mic
+   * (separate from the call and the recorder), so the page's mute button has to be forwarded here
+   * or a muted speaker keeps getting transcribed. */
+  muted?: boolean;
 }
 
 function toWsUrl(path: string): string {
@@ -53,6 +57,7 @@ export function useRealtimeTranscribe({
   token,
   startedAtMs,
   onCandidateTurn,
+  muted,
 }: UseRealtimeTranscribeArgs): {
   finals: LiveTranscriptItem[];
   interims: RealtimeInterims;
@@ -69,6 +74,15 @@ export function useRealtimeTranscribe({
   useEffect(() => {
     onCandidateTurnRef.current = onCandidateTurn;
   }, [onCandidateTurn]);
+
+  // Mute gating, kept in a ref (and applied to the live track) so toggling mute never tears down /
+  // reconnects the socket. The worklet below checks mutedRef before sending.
+  const mutedRef = useRef(Boolean(muted));
+  const streamRef = useRef<MediaStream | null>(null);
+  useEffect(() => {
+    mutedRef.current = Boolean(muted);
+    streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+  }, [muted]);
 
   useEffect(() => {
     if (!enabled || !sessionId || !token) return;
@@ -100,6 +114,9 @@ export function useRealtimeTranscribe({
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+        streamRef.current = stream;
+        // Honor a mute that was already on when this capture started (e.g. joined muted).
+        if (mutedRef.current) stream.getAudioTracks().forEach((t) => (t.enabled = false));
         // Ask for a 24kHz context; the worklet also downsamples from the actual rate, so this is
         // correct whether or not the browser honors the request.
         const Ctx =
@@ -111,7 +128,9 @@ export function useRealtimeTranscribe({
         sourceNode = audioCtx.createMediaStreamSource(stream);
         workletNode = new AudioWorkletNode(audioCtx, "pcm-downsampler");
         workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
-          if (socket.readyState === WebSocket.OPEN) socket.send(e.data);
+          // Don't stream this side's audio while muted. The disabled track already yields silence,
+          // but skipping the send entirely guarantees no muted audio ever reaches the transcriber.
+          if (socket.readyState === WebSocket.OPEN && !mutedRef.current) socket.send(e.data);
         };
         sourceNode.connect(workletNode);
         // Not connected to destination — we don't want to echo the mic to the speakers.
@@ -192,6 +211,7 @@ export function useRealtimeTranscribe({
         /* best-effort teardown */
       }
       void audioCtx?.close().catch(() => {});
+      streamRef.current = null;
       stream?.getTracks().forEach((t) => t.stop());
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         try {

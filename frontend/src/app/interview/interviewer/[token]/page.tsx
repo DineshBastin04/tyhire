@@ -271,6 +271,7 @@ export default function InterviewerCapturePage() {
     enabled: joined && !callEnded,
     token: session?.interviewer_join_token ?? undefined,
     startedAtMs: callStartTime,
+    muted: micMuted,
     onCandidateTurn: (text) => {
       // Skip trivial turns ("yes", "okay, sure") — now that this also runs free-form on every
       // candidate turn, a word-count floor keeps the per-turn evaluation cost in check.
@@ -291,6 +292,7 @@ export default function InterviewerCapturePage() {
     startedAtMs: callStartTime,
     authToken: session?.interviewer_join_token ?? undefined,
     tokenHeaderKey: "X-Interviewer-Token",
+    muted: micMuted,
   });
 
   // Polled live transcript items from both candidate & interviewer
@@ -684,9 +686,12 @@ export default function InterviewerCapturePage() {
 
   function toggleMic() {
     const muted = webrtcApiRef.current?.toggleMic() ?? false;
-    // The interviewer's voice is captured twice: once by the call, and once by the
-    // audio-only recorder feeding the live transcript. Muting has to reach both, or the
-    // transcript keeps attributing speech to someone the candidate cannot hear.
+    // The interviewer's voice is captured on SEVERAL independent paths, and muting has to reach
+    // every one or the transcript keeps attributing speech the candidate never heard:
+    //   1. the WebRTC call            -> webrtcApiRef.toggleMic() above
+    //   2. the audio-only recorder    -> streamRef track toggle here
+    //   3. live transcription (realtime + chunk fallback) -> the useRealtimeTranscribe /
+    //      useLiveSpeech hooks, which read `micMuted` via their `muted` prop (set just below).
     streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !muted));
     setMicMuted(muted);
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { postForm } from "@/lib/api";
 
 export interface LiveTranscriptItem {
@@ -62,6 +62,7 @@ export function useLiveSpeech({
   startedAtMs,
   authToken,
   tokenHeaderKey,
+  muted,
 }: {
   sessionId?: string;
   speaker: "candidate" | "interviewer";
@@ -69,9 +70,20 @@ export function useLiveSpeech({
   startedAtMs?: number;
   authToken?: string;
   tokenHeaderKey?: string;
+  /** When true, mute this capture's own mic track so its uploaded chunks hold silence — the page
+   * mute button doesn't reach this independent stream otherwise. */
+  muted?: boolean;
 }) {
   const [liveItems, setLiveItems] = useState<LiveTranscriptItem[]>([]);
   const [isCapturing, setIsCapturing] = useState(false);
+
+  // Mute gating via a ref + direct track toggle, so changing mute doesn't restart the capture.
+  const mutedRef = useRef(Boolean(muted));
+  const streamRef = useRef<MediaStream | null>(null);
+  useEffect(() => {
+    mutedRef.current = Boolean(muted);
+    streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !muted));
+  }, [muted]);
 
   useEffect(() => {
     if (!enabled || !sessionId) return;
@@ -152,6 +164,9 @@ export function useLiveSpeech({
           return;
         }
         stream = s;
+        streamRef.current = s;
+        // Honor a mute that was already on when this capture started.
+        if (mutedRef.current) s.getAudioTracks().forEach((t) => (t.enabled = false));
         startChunk();
       })
       .catch(() => {
@@ -166,6 +181,7 @@ export function useLiveSpeech({
       active.forEach((recorder) => {
         if (recorder.state !== "inactive") recorder.stop();
       });
+      streamRef.current = null;
       stream?.getTracks().forEach((t) => t.stop());
     };
   }, [enabled, sessionId, speaker, startedAtMs, authToken, tokenHeaderKey]);
