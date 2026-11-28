@@ -396,6 +396,22 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-28 — Scoring: flush the Interview Score before the slow affect analysis (faster "Scoring…" resolve)
+- **What:** In `_process_recordings_and_save`, the Interview Score (`interview_ai_evaluation` +
+  `transcript_status`) is set right after scoring, but the task's only `db.commit()` was at the very
+  end — *after* voice-tone and facial-affect analysis. Since the scorecard polls while
+  `transcript_status == "pending"`, the "⏳ Scoring in progress" indicator lingered through the whole
+  (unrelated) affect pass even though scoring had finished minutes earlier. Added an early
+  best-effort `db.commit()` immediately after the score/terminal-status is set, before the affect
+  analysis; the final commit still persists the affect signals.
+- **Why:** Observed on a real interview ("Suriyan test 1", scored 71/100): scoring completed, but the
+  number didn't surface until the facial/voice analysis also finished. Also hardens the pipeline — the
+  score is now durably saved before the slow steps, so a later crash can't revert it (the end-of-task
+  failure handler only touches a still-"pending" status).
+- **Files:** `backend/app/api/v1/interviews.py` (`_process_recordings_and_save`).
+- **Verification:** module parses + imports; change is a best-effort early flush wrapped in
+  try/except with rollback. End-to-end latency improvement to confirm on the next real interview.
+
 ### 2026-11-27 — Scoring: filter non-technical chatter + treat 2-3 questions as a complete interview
 - **What:** Two refinements on top of the graduated-gate change below. (1) The knowledge pass now
   only extracts genuine **technical/role-relevant** Q&A and is explicitly told to EXCLUDE greetings,
