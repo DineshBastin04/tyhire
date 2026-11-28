@@ -1703,21 +1703,29 @@ export default function InterviewerCapturePage() {
                   {consolidatedReport?.fit_score != null ? `${Number(consolidatedReport.fit_score).toFixed(0)}/100` : "Not scored"}
                 </p>
               </div>
-              <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3">
-                <span className="text-[11px] font-bold text-zinc-500 uppercase">Proctoring</span>
+              <div
+                className="bg-zinc-50 border border-zinc-200 rounded-xl p-3"
+                title="How honest the session looked. Starts at 0 (clean) and rises as the system spots red flags — tab-switching, a second face/voice, reading off-screen, unauthorized apps, etc. Advisory only; a human decides."
+              >
+                <span className="text-[11px] font-bold text-zinc-500 uppercase">Cheating Risk</span>
                 {consolidatedReport?.integrity_score != null ? (() => {
-                  // Integrity score: 100 = clean, 0 = heavily flagged. Colour by band so a low
-                  // (flagged) score actually LOOKS alarming instead of a misleading green.
-                  // Bands mirror the backend: needs_review when < 85 (compute_integrity_score).
-                  const s = Number(consolidatedReport.integrity_score);
+                  // Shown as a RISK: 0 = clean session, 100 = many/serious red flags. This is the
+                  // INVERSE of the backend integrity_score (where 100 = clean) — flipped here so the
+                  // "Cheating Risk" label reads the intuitive way (higher number = worse). Colour by
+                  // band so a risky session looks alarming. Backend flags needs_review when integrity
+                  // < 85, i.e. risk > 15.
+                  const risk = Math.round(100 - Number(consolidatedReport.integrity_score));
                   const { color, label } =
-                    s >= 85 ? { color: "text-emerald-600", label: "Clean" }
-                    : s >= 60 ? { color: "text-amber-600", label: "Some flags" }
-                    : { color: "text-red-600", label: "Needs review" };
+                    risk <= 15 ? { color: "text-emerald-600", label: "Low risk" }
+                    : risk <= 40 ? { color: "text-amber-600", label: "Some risk" }
+                    : { color: "text-red-600", label: "High risk" };
                   return (
                     <>
-                      <p className={`text-xl font-extrabold mt-0.5 ${color}`}>{s.toFixed(0)}/100</p>
+                      <p className={`text-xl font-extrabold mt-0.5 ${color}`}>{risk}/100</p>
                       <span className={`text-[10px] font-semibold ${color}`}>{label}</span>
+                      <p className="text-[9px] text-zinc-400 mt-1 leading-tight">
+                        Higher = more red flags. Advisory.
+                      </p>
                     </>
                   );
                 })() : (

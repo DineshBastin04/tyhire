@@ -396,6 +396,23 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-11-28 — Scorecard: rename "Proctoring" tile to "Cheating Risk" (plain English, inverted)
+- **What:** The consolidated scorecard's "Proctoring" tile showed the raw `integrity_score`
+  (100 = clean, 0 = flagged) under a jargon label HR didn't understand. Relabeled it **"Cheating
+  Risk"** and flipped the number to `100 − integrity_score`, so it reads the intuitive way: **0 = clean
+  session, 100 = many/serious red flags**. Color bands inverted accordingly (≤15 green "Low risk",
+  ≤40 amber "Some risk", else red "High risk"), plus a one-line explainer ("Higher = more red flags.
+  Advisory.") and a hover tooltip describing what the signals are.
+- **Why:** HR asked for a layman term instead of "Proctoring". "Cheating Risk" is self-explanatory,
+  and high = bad matches intuition (the old integrity score read backwards — a low number was the
+  alarming one). Still advisory — the tile and tooltip say a human decides.
+- **Files:** `frontend/src/app/interview/interviewer/[token]/page.tsx` (the scorecard tile only).
+- **Note / follow-up:** other surfaces still use the integrity framing (100 = clean) — the PDF report,
+  the Decision Summary block, and the HR review pages (`integrityLabel.ts` bands). They should be
+  aligned to the Cheating-Risk framing for consistency; deferred as a follow-up.
+- **Verification:** frontend recompiles clean, interviewer page renders with no app console errors.
+  Logic: integrity 0 → risk 100 → "High risk" (red); integrity 100 → risk 0 → "Low risk" (green).
+
 ### 2026-11-28 — Job form: explain the "Require desktop probe" setting so HR doesn't strand candidates
 - **What:** The job form's "Desktop integrity monitor → Require the desktop probe" checkbox had no
   explanation. A job created with it ON silently blocks every candidate on that role at the
