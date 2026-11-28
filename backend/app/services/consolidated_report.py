@@ -187,18 +187,21 @@ def build_consolidated_report_pdf(report: dict[str, Any]) -> bytes:
     _iv_txt = (f"{_iv:.0f}/100" + (f" [{_src_lbl}]" if _src_lbl else "")) if _iv is not None else "Not scored"
     _fit = report.get("fit_score")
     _fit_txt = f"{_fit:.0f}/100" if _fit is not None else "Not scored"
+    # Shown as cheating RISK (0 = clean, 100 = many/serious red flags) — the inverse of the stored
+    # integrity_score (100 = clean) — so it reads the intuitive way under a "Cheating Risk" label.
     _integ = report.get("integrity_score")
     if _integ is None:
-        _integ_txt = "Pending"
+        _risk_txt = "Pending"
     else:
-        _band = "Clean" if _integ >= 85 else ("Some flags" if _integ >= 60 else "Needs review")
-        _integ_txt = f"{_integ:.0f}/100 ({_band})"
+        _risk = max(0.0, min(100.0, 100.0 - _integ))
+        _band = "Low risk" if _risk <= 15 else ("Some risk" if _risk <= 40 else "High risk")
+        _risk_txt = f"{_risk:.0f}/100 ({_band})"
 
     pdf.set_font("Helvetica", "B", 13)
     pdf.cell(0, 8, "Decision Summary", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 10)
     pdf.multi_cell(0, 5, _sanitize(
-        f"Interview: {_iv_txt}    AI Fit: {_fit_txt}    Proctoring: {_integ_txt}"),
+        f"Interview: {_iv_txt}    AI Fit: {_fit_txt}    Cheating Risk: {_risk_txt}"),
         new_x="LMARGIN", new_y="NEXT")
 
     _lean = report.get("interview_lean") or report.get("interview_recommendation")
@@ -228,7 +231,7 @@ def build_consolidated_report_pdf(report: dict[str, Any]) -> bytes:
         _fe = str(_f.get("evidence", "")).strip()
         _points.append(f"AI flag - {_ft}: {_fe}" if _fe else f"AI flag - {_ft}")
     if report.get("integrity_needs_review"):
-        _points.append("Proctoring integrity needs human review (flagged moments listed below).")
+        _points.append("Cheating risk needs human review (flagged moments listed below).")
     _idv = report.get("identity_verification") or {}
     _verdict = _idv.get("verdict")
     if _verdict and _verdict not in ("match", "verified", "pass") and not _idv.get("cleared_by_hr"):
@@ -266,12 +269,13 @@ def build_consolidated_report_pdf(report: dict[str, Any]) -> bytes:
     fit = report.get("fit_score")
     fit_str = f"{fit:.0f}/100" if fit is not None else "Not Scored"
     integ = report.get("integrity_score")
-    integ_str = f"{integ:.1f}/100" if integ is not None else "Pending"
+    # Cheating risk = 100 - integrity_score (0 = clean, 100 = many/serious red flags).
+    risk_str = f"{max(0.0, min(100.0, 100.0 - integ)):.0f}/100" if integ is not None else "Pending"
     decision = report.get("interviewer_decision") or "No decision"
 
     pdf.cell(0, 7, f"Interview Score: {iv_str}", 1, 1, "C")
     pdf.cell(60, 7, f"AI Fit (Resume): {fit_str}", 1, 0, "C")
-    pdf.cell(65, 7, f"Proctoring Integrity: {integ_str}", 1, 0, "C")
+    pdf.cell(65, 7, f"Cheating Risk: {risk_str}", 1, 0, "C")
     pdf.cell(65, 7, f"Interviewer Decision: {decision.capitalize()}", 1, 1, "C")
     pdf.ln(4)
 
@@ -326,10 +330,10 @@ def build_consolidated_report_pdf(report: dict[str, Any]) -> bytes:
     # Proctoring & Integrity Flags
     flags = report.get("flagged_moments") or []
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 7, f"Proctoring Analysis ({len(flags)} flagged moments)", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, f"Cheating-Risk Analysis ({len(flags)} flagged moments)", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 9)
     if not flags:
-        pdf.cell(0, 6, "- Clean session: No proctoring anomalies or gaze violations detected.", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 6, "- Clean session: no red flags detected.", new_x="LMARGIN", new_y="NEXT")
     else:
         for f in flags[:8]:
             sec = int(f.get("session_offset_ms", 0) / 1000)
@@ -413,10 +417,12 @@ def send_consolidated_report(db: Session, session_id: uuid.UUID, recipient_email
     pdf_bytes = build_consolidated_report_pdf(report)
 
     candidate_name = report.get("candidate_name") or "the candidate"
+    _integ = report.get("integrity_score")
+    _risk_txt = f"{max(0.0, min(100.0, 100.0 - _integ)):.0f}/100" if _integ is not None else "Pending"
     body = (
         f"Consolidated interview evaluation for {candidate_name}.\n\n"
         f"Overall fit score: {report.get('fit_score')}\n"
-        f"Integrity score: {report.get('integrity_score')}\n\n"
+        f"Cheating risk: {_risk_txt}  (0 = clean, 100 = many/serious red flags)\n\n"
         f"The full evaluation scorecard is attached as a PDF.\n\n"
         f"— TyHire"
     )

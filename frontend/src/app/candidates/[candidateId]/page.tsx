@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { BASE_URL, deleteJson, getJson, postJson } from "@/lib/api";
-import { getIntegrityScoreBand } from "@/lib/integrityLabel";
+import { getCheatingRiskBand } from "@/lib/integrityLabel";
 import { getScoreLabel } from "@/lib/scoreLabel";
 import { useDialog } from "@/components/Dialog";
 import L1AudioUploader from "@/components/L1AudioUploader";
@@ -648,9 +648,9 @@ export default function CandidateDetailPage() {
                 <>
                   {" · "}
                   <span
-                    className={`text-xs ${getIntegrityScoreBand(latestSession.integrity_score).badgeClass}`}
+                    className={`text-xs ${getCheatingRiskBand(latestSession.integrity_score).badgeClass}`}
                   >
-                    {getIntegrityScoreBand(latestSession.integrity_score).label}
+                    {getCheatingRiskBand(latestSession.integrity_score).label}
                   </span>
                 </>
               )}

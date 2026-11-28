@@ -3,7 +3,7 @@
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { BASE_URL, getJson, postJson } from "@/lib/api";
-import { getIntegrityScoreBand, getSeverityBand } from "@/lib/integrityLabel";
+import { getCheatingRiskBand, getSeverityBand } from "@/lib/integrityLabel";
 import { useDialog } from "@/components/Dialog";
 import type { IdentityCheck, IntegrityFlag, InterviewSession, QaExchange } from "@/lib/types";
 
@@ -110,14 +110,16 @@ export default function ReviewDetailPage() {
         <h1 className="text-xl font-semibold">{session.candidate_name}</h1>
         <p className="text-sm text-zinc-500 flex items-center gap-2 mt-1">
           {session.integrity_score !== null ? (
-            <span className={`text-xs ${getIntegrityScoreBand(session.integrity_score).badgeClass}`}>
-              {getIntegrityScoreBand(session.integrity_score).label}
+            <span className={`text-xs ${getCheatingRiskBand(session.integrity_score).badgeClass}`}>
+              {getCheatingRiskBand(session.integrity_score).label}
             </span>
           ) : (
-            <span>Integrity score: —</span>
+            <span>Cheating risk: —</span>
           )}
           {session.integrity_score !== null && (
-            <span className="text-xs text-zinc-400">({session.integrity_score}/100)</span>
+            <span className="text-xs text-zinc-400">
+              ({getCheatingRiskBand(session.integrity_score).risk}/100 risk)
+            </span>
           )}
           <span>· Status: {session.status}</span>
         </p>
