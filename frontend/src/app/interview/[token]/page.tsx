@@ -509,6 +509,17 @@ function sendSignal(session: InterviewSession, signal_type: SignalType, session_
   });
 }
 
+// --- Voice-vs-lip-movement proctoring (candidate side) ----------------------------------------
+// Catches a second person answering, or audio piped in, while the candidate's mouth stays shut:
+// the mic carries sustained voice but the face model's mouth-openness (jawOpen) stays near zero.
+// Deliberately conservative to avoid false flags on soft/low-movement talkers. Every threshold is
+// a STARTING value to tune on real interviews, not a validated constant.
+const LIP_WINDOW_MS = 2000;       // rolling window the voice and mouth samples are compared over
+const VOICE_ACTIVE_RMS = 0.045;   // mic loudness (0-1 time-domain RMS) at/above this = voice present
+const VOICE_RATIO_MIN = 0.55;     // this fraction of the window must be voice -> sustained talking
+const MOUTH_MOVING_MAX = 0.12;    // jawOpen must stay at/below this the WHOLE window -> lips not moving
+const LIP_MISMATCH_WEIGHT = 8;    // integrity weight 0-10; high, because this is a strong cheating signal
+
 function StartGate({ session, onReady }: { session: InterviewSession; onReady: () => void }) {
   const [status, setStatus] = useState<"checking" | "waiting_probe" | "identity_blocked" | "error">(
     "checking"
@@ -666,7 +677,7 @@ function InterviewRecorder({
   const streamRef = useRef<MediaStream | null>(null);
   const webrtcApiRef = useRef<WebRTCApi | null>(null);
   const pendingSignals = useRef<
-    { signal_type: SignalType; session_offset_ms: number; meta?: Record<string, unknown> }[]
+    { signal_type: SignalType; session_offset_ms: number; meta?: Record<string, unknown>; weight?: number }[]
   >([]);
   const [finishing, setFinishing] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -831,11 +842,14 @@ function InterviewRecorder({
   // meta is optional and carried through to the reviewer's timeline. For the gaze signals
   // it records which way the eyes went, so a flag raised weeks earlier can be read back as
   // "eyes down" rather than an unqualified "gaze off-screen" that nobody can now check.
-  function pushSignal(signal_type: SignalType, meta?: Record<string, unknown>) {
+  function pushSignal(signal_type: SignalType, meta?: Record<string, unknown>, weight?: number) {
     pendingSignals.current.push({
       signal_type,
       session_offset_ms: Date.now() - startRef.current,
       ...(meta ? { meta } : {}),
+      // Most signals leave weight unset (the backend defaults it to 1 and they matter mainly
+      // through clustering). A few strong standalone signals send an explicit higher weight.
+      ...(weight != null ? { weight } : {}),
     });
   }
 
@@ -987,6 +1001,8 @@ function InterviewRecorder({
     let stream: MediaStream;
     let faceInterval: ReturnType<typeof setInterval> | undefined;
     let sentimentInterval: ReturnType<typeof setInterval> | undefined;
+    let voiceMeterId: ReturnType<typeof setInterval> | undefined;
+    let audioCtx: AudioContext | null = null;
     const detectFace = createFaceSignalDetector();
     // Consecutive-hit counters so a single bad frame (blink, brief head turn) doesn't flag —
     // only sustained conditions do, matching the roadmap's "never an alarm on its own" rule.
@@ -1071,6 +1087,38 @@ function InterviewRecorder({
         takeSentimentSample();
         sentimentInterval = setInterval(takeSentimentSample, 60000);
 
+        // --- Voice-vs-lip-movement proctoring. Measure mic loudness continuously here; the face
+        // loop below reads mouth-openness and, over a rolling window, flags sustained voice while
+        // the candidate's mouth stays shut (a second person answering, or audio piped in). ---
+        let voiceSamples: { t: number; active: boolean }[] = [];
+        let mouthSamples: { t: number; open: number }[] = [];
+        let lipMismatchStreak = 0;
+        let lipMismatchReported = false;
+        try {
+          const Ctx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          audioCtx = new Ctx();
+          void audioCtx.resume().catch(() => {});
+          const srcNode = audioCtx.createMediaStreamSource(s);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 512;
+          srcNode.connect(analyser);
+          const buf = new Float32Array(analyser.fftSize);
+          voiceMeterId = setInterval(() => {
+            // A muted mic track delivers silence, so a muted candidate never trips this check.
+            analyser.getFloatTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+            const rms = Math.sqrt(sum / buf.length);
+            const now = Date.now();
+            voiceSamples.push({ t: now, active: rms >= VOICE_ACTIVE_RMS });
+            while (voiceSamples.length && voiceSamples[0].t < now - LIP_WINDOW_MS) voiceSamples.shift();
+          }, 150);
+        } catch {
+          // No Web Audio support / analysis unavailable — this one check just won't run.
+        }
+
         // Runs client-side only (MediaPipe WASM) — raw video never leaves the browser for
         // this; only the derived signal (e.g. "gaze off-screen") gets sent to the backend.
         faceInterval = setInterval(async () => {
@@ -1082,6 +1130,46 @@ function InterviewRecorder({
           if (cameraOffRef.current) return;
           const result = await detectFace(videoRef.current);
           if (!result) return;
+
+          // Voice-vs-lip-movement: sustained mic voice while the mouth stays shut across the
+          // rolling window => likely a second person answering or audio piped in. Needs a face
+          // (mouthOpen != null) to judge; no face resets it rather than flagging blindly. A streak
+          // of 2 means the condition held across two detection frames (~2.8s) before it reports.
+          if (result.mouthOpen != null) {
+            const now = Date.now();
+            mouthSamples.push({ t: now, open: result.mouthOpen });
+            while (mouthSamples.length && mouthSamples[0].t < now - LIP_WINDOW_MS) mouthSamples.shift();
+            const haveFullWindow =
+              voiceSamples.length >= 6 &&
+              mouthSamples.length >= 2 &&
+              now - mouthSamples[0].t >= LIP_WINDOW_MS * 0.6;
+            if (haveFullWindow) {
+              const voiceActiveRatio =
+                voiceSamples.filter((v) => v.active).length / voiceSamples.length;
+              const maxMouthOpen = Math.max(...mouthSamples.map((m) => m.open));
+              if (voiceActiveRatio >= VOICE_RATIO_MIN && maxMouthOpen <= MOUTH_MOVING_MAX) {
+                lipMismatchStreak++;
+                if (lipMismatchStreak >= 2 && !lipMismatchReported) {
+                  lipMismatchReported = true;
+                  pushSignal(
+                    "second_voice",
+                    {
+                      reason: "voice_without_lip_movement",
+                      voice_active_ratio: Number(voiceActiveRatio.toFixed(2)),
+                      max_mouth_open: Number(maxMouthOpen.toFixed(3)),
+                    },
+                    LIP_MISMATCH_WEIGHT,
+                  );
+                }
+              } else {
+                lipMismatchStreak = 0;
+                lipMismatchReported = false;
+              }
+            }
+          } else {
+            lipMismatchStreak = 0;
+            lipMismatchReported = false;
+          }
 
           // Reported once per episode, not once per frame. These conditions persist for as
           // long as they last, and re-sending every 800ms produced hundreds of identical
@@ -1171,6 +1259,8 @@ function InterviewRecorder({
       clearInterval(flushInterval);
       clearInterval(faceInterval);
       clearInterval(sentimentInterval);
+      clearInterval(voiceMeterId);
+      void audioCtx?.close().catch(() => {});
       stream?.getTracks().forEach((t) => t.stop());
     };
     // Intentionally keyed on session.id (a stable primitive), not the session object

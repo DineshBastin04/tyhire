@@ -396,6 +396,28 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-01 — Proctoring: detect "voice without lip movement" (double-voice / lip-sync, implements second_voice)
+- **What:** The `second_voice` signal type existed but nothing ever emitted it. Implemented it with a
+  cross-modal check on the candidate side: compare mic voice-activity against the face model's
+  mouth-openness. When the mic carries sustained voice (>= `VOICE_RATIO_MIN` of a 2s window above an
+  RMS floor) while the candidate's mouth stays shut (`jawOpen` <= `MOUTH_MOVING_MAX` the whole
+  window), and that holds across two detection frames (~2.8s), it emits `second_voice` with weight 8
+  and meta `{reason: "voice_without_lip_movement", voice_active_ratio, max_mouth_open}`. Catches a
+  second person answering off-screen or audio piped in while the candidate's lips don't match.
+- **How:** Reuses infra already on the page - the MediaPipe FaceLandmarker (already running for gaze;
+  now also reads the `jawOpen` blendshape) and the proctoring mic stream (a new Web Audio AnalyserNode
+  measures RMS loudness). No new model, no server cost, runs in-browser. A muted mic yields silence so
+  a muted candidate never trips it; no face in frame resets it rather than flagging blindly. `pushSignal`
+  gained an optional `weight` (most frontend signals leave it default 1; this strong one sends 8).
+- **Why:** HR asked to catch candidates being fed answers / lip-syncing. True speaker diarization and
+  deepfake-grade lip-sync are heavier/research-grade; this cross-modal heuristic is the practical 80/20.
+- **Files:** `frontend/src/lib/faceDetection.ts` (expose `mouthOpen` from `jawOpen`),
+  `frontend/src/app/interview/[token]/page.tsx` (voice meter + combine logic + weighted `second_voice`).
+  Thresholds are named constants at the top of the candidate page - CALIBRATE on real interviews
+  (soft/low-movement talkers are the main false-positive risk).
+- **Verification:** frontend recompiles clean (TS type-checks). Live behavior (flag fires on the real
+  scenario, no false flags on a normal talker) is manual QA - needs a camera+mic call to exercise.
+
 ### 2026-12-01 — Docs: plain-English "Candidate Scoring Guide" for HR (web + PDF)
 - **What:** Added an HR-facing explainer of how the four scorecard read-outs are produced — AI Fit
   (Resume), Interview Score (with the two-pass Knowledge/Articulation walkthrough, the fixed-math

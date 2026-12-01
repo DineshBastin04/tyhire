@@ -62,6 +62,22 @@ export interface FaceSignalResult {
   /** False when the model returned no blendshapes and the estimate fell back to iris
    * geometry — recorded so a quieter detector can be explained rather than puzzled over. */
   usedBlendshapes: boolean;
+  /** Mouth openness from the model's `jawOpen` blendshape (0 = shut, ~0.3-0.5 during normal
+   * speech). The candidate page compares this against mic voice-activity to catch "voice present
+   * but lips not moving" — a second person answering, or audio piped in. null when there is no
+   * face in frame or the model emitted no blendshapes that frame (can't judge → don't flag). */
+  mouthOpen: number | null;
+}
+
+/** Reads one named ARKit blendshape score (0..1) from MediaPipe's output, or null if the model
+ * emitted none this frame. */
+function blendshapeScore(
+  categories: { categoryName?: string; score?: number }[] | undefined,
+  name: string,
+): number | null {
+  if (!categories) return null;
+  const match = categories.find((c) => c.categoryName === name);
+  return match ? match.score ?? 0 : null;
 }
 
 // Landmark indices from MediaPipe's 468-point face mesh: nose tip and the two outer eye
@@ -113,6 +129,7 @@ export function createFaceSignalDetector() {
           downwardGaze: false,
           gazeDirection: "center",
           usedBlendshapes: false,
+          mouthOpen: null,
         };
       }
 
@@ -131,11 +148,13 @@ export function createFaceSignalDetector() {
       }
       lastNose = { x: nose.x, y: nose.y };
 
-      const gaze = estimateGaze(landmarks, result.faceBlendshapes?.[0]?.categories);
+      const blendshapes = result.faceBlendshapes?.[0]?.categories;
+      const gaze = estimateGaze(landmarks, blendshapes);
       const direction = stabilize(gaze?.direction ?? "center");
 
       return {
         faceCount: faces.length,
+        mouthOpen: blendshapeScore(blendshapes, "jawOpen"),
         // Still true for a hard head turn even if the eyes cannot be resolved — that was
         // the whole of this check before and it is a real finding on its own. What is new
         // is the other half: eyes off the screen while the head stays square to it, which
