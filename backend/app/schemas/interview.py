@@ -246,6 +246,12 @@ class EvaluateLiveAnswerRequest(BaseModel):
     _bound_concepts = field_validator("expected_concepts")(_reject_long_concepts)
 
 
+class QuestionConceptsRequest(BaseModel):
+    # An interviewer's own (free-text) question, to derive expected concepts for so live answer
+    # evaluation can score against it like a suggested question.
+    question_text: str = Field(min_length=1, max_length=2000)
+
+
 class RateQuestionAnswerRequest(BaseModel):
     question_id: str = Field(min_length=1, max_length=256)
     question_text: str = Field(min_length=1, max_length=2000)

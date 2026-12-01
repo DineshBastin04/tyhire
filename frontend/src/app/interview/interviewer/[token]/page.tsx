@@ -193,6 +193,9 @@ export default function InterviewerCapturePage() {
   const [refreshingQuestions, setRefreshingQuestions] = useState(false);
   const [activeQuestion, setActiveQuestion] = useState<SuggestedQuestion | null>(null);
   const [activeEvaluation, setActiveEvaluation] = useState<AnswerEvaluation | null>(null);
+  // Interviewer's own (free-text) question → becomes the active question, with AI-derived concepts.
+  const [ownQuestionText, setOwnQuestionText] = useState("");
+  const [derivingConcepts, setDerivingConcepts] = useState(false);
   const [evaluatingAnswer, setEvaluatingAnswer] = useState(false);
   const [ratedQuestions, setRatedQuestions] = useState<RatedQuestion[]>([]);
 
@@ -480,6 +483,48 @@ export default function InterviewerCapturePage() {
     setActiveEvaluation(null);
     setActiveTab("questions");
   }, []);
+
+  // Ask the interviewer's OWN question: activate it immediately (so live evaluation + rating work),
+  // add it to the top of the bank, then fill in AI-derived expected concepts in the background so
+  // its live score is as sharp as a suggested question's.
+  async function askOwnQuestion() {
+    if (!session) return;
+    const text = ownQuestionText.trim();
+    if (!text) return;
+    const id = `own-${Date.now()}`;
+    const q: SuggestedQuestion = {
+      id,
+      category: "Your question",
+      question: text,
+      context_reason: "Interviewer's own question",
+      expected_concepts: [],
+      difficulty: "intermediate",
+    };
+    setSuggestedQuestions((prev) => [q, ...prev]);
+    setActiveQuestion(q);
+    setActiveEvaluation(null);
+    setOwnQuestionText("");
+    setActiveTab("questions");
+    setDerivingConcepts(true);
+    try {
+      const res = await postJson<{ expected_concepts: string[] }>(
+        `/interviews/${session.id}/question-concepts`,
+        { question_text: text },
+        { "X-Interviewer-Token": session.interviewer_join_token ?? "" },
+      );
+      const concepts = res?.expected_concepts ?? [];
+      if (concepts.length) {
+        setSuggestedQuestions((prev) =>
+          prev.map((x) => (x.id === id ? { ...x, expected_concepts: concepts } : x)),
+        );
+        setActiveQuestion((cur) => (cur?.id === id ? { ...cur, expected_concepts: concepts } : cur));
+      }
+    } catch {
+      // Best-effort — the question is still usable live, just without the concept hints.
+    } finally {
+      setDerivingConcepts(false);
+    }
+  }
 
   // Let the realtime onCandidateTurn trigger call the latest runAnswerEvaluation without
   // re-opening the transcription socket on every render.
@@ -1381,6 +1426,31 @@ export default function InterviewerCapturePage() {
                     >
                       {refreshingQuestions ? "Refreshing…" : "↻ Refresh"}
                     </button>
+                  </div>
+
+                  {/* Interviewer's own question — type it to activate it, so the live accuracy
+                      evaluation and per-question rating work for it (not just suggested ones). */}
+                  <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-2.5 space-y-2">
+                    <textarea
+                      value={ownQuestionText}
+                      onChange={(e) => setOwnQuestionText(e.target.value)}
+                      placeholder="Ask your own question — type it here to evaluate the answer against it…"
+                      rows={2}
+                      className="w-full text-xs rounded-lg border border-zinc-200 bg-surface px-2.5 py-2 resize-none focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-zinc-500">
+                        {derivingConcepts ? "Deriving key concepts…" : "Becomes the active question."}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={askOwnQuestion}
+                        disabled={!ownQuestionText.trim()}
+                        className="text-[11px] font-semibold px-2.5 py-1.5 rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        + Ask &amp; activate
+                      </button>
+                    </div>
                   </div>
 
                   <div className="space-y-2">

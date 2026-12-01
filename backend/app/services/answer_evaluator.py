@@ -1,12 +1,60 @@
 import logging
 from typing import Any
 
-from app.services.openai_client import call_tool
+from app.services.openai_client import OpenAIToolError, call_tool
 
 logger = logging.getLogger(__name__)
 
 # How many follow-up questions to surface to the interviewer at once.
 MAX_FOLLOWUPS = 3
+
+
+# --- Expected-concepts deriver: for an interviewer's OWN (free-text) question, work out the key
+# points a strong answer should cover, so live evaluation can score it the same way it scores the
+# AI-suggested questions (which ship their own expected_concepts). -----------------------------
+_EXPECTED_CONCEPTS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "expected_concepts",
+        "description": (
+            "List the 3-5 key concepts or points a strong answer to the given interview question "
+            "should cover. Short labels, not sentences."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "concepts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "3-5 short concept labels a good answer should include.",
+                }
+            },
+            "required": ["concepts"],
+        },
+    },
+}
+
+
+def derive_expected_concepts(question_text: str, job_context: str = "this role") -> list[str]:
+    """Best-effort: 3-5 expected-concept labels for a free-text interview question, or an empty
+    list on any failure (the question is still usable live, just without the concept hints)."""
+    question = (question_text or "").strip()
+    if not question:
+        return []
+    try:
+        result = call_tool(
+            system=(
+                "You are a strict technical interviewer. For the given question, list the 3-5 key "
+                "concepts a strong answer should cover. Be concise — concept labels, not sentences."
+            ),
+            user_content=f"Role context: {job_context}\n\nInterview question: {question}",
+            tool=_EXPECTED_CONCEPTS_TOOL,
+        )
+    except OpenAIToolError as exc:
+        logger.warning("Expected-concepts derivation failed: %s", exc)
+        return []
+    concepts = result.get("concepts") or []
+    return [str(c).strip() for c in concepts if isinstance(c, str) and c.strip()][:8]
 
 # --- Question mode: score the answer against a specific question + its expected concepts, and
 # propose follow-ups grounded in what the candidate actually said. -----------------------------

@@ -396,6 +396,24 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-01 — Interviewer can "ask my own question" with live scoring (AI-derived expected concepts)
+- **What:** Live answer evaluation + per-question rating were tied to the `activeQuestion`, which
+  could only be set by clicking an AI-suggested question — so an interviewer's OWN (improvised)
+  question got no live accuracy score (it fell to the evaluator's free-form mode). Added an "Ask your
+  own question" input to the interviewer's question-bank tab: typing a question and hitting
+  "+ Ask & activate" makes it the active question (added to the top of the bank), so live evaluation
+  and rating work for it. In the background it calls a new endpoint to derive the question's expected
+  concepts, so the live score is as sharp as a suggested question's. (The FINAL post-interview score
+  already covered own questions — `interview_scorer` reads the whole transcript — so this only closes
+  the LIVE gap.)
+- **Files:** `backend/app/services/answer_evaluator.py` (`derive_expected_concepts` + tool),
+  `backend/app/schemas/interview.py` (`QuestionConceptsRequest`, validated),
+  `backend/app/api/v1/interviews.py` (`POST /{id}/question-concepts`, `require_interviewer_token`),
+  `frontend/src/app/interview/interviewer/[token]/page.tsx` (input + `askOwnQuestion` handler).
+- **Verification:** backend imports clean; live endpoint test returned sensible concepts for a real
+  question (`["Process isolation", "Thread sharing", ...]`); unauthenticated call → 422. Full UI
+  click-through is manual QA (needs a live call).
+
 ### 2026-12-01 — Proctoring: detect "voice without lip movement" (double-voice / lip-sync, implements second_voice)
 - **What:** The `second_voice` signal type existed but nothing ever emitted it. Implemented it with a
   cross-modal check on the candidate side: compare mic voice-activity against the face model's

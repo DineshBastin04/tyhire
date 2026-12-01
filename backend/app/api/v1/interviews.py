@@ -62,6 +62,7 @@ from app.schemas.interview import (
     LiveTranscriptOut,
     SendConsolidatedReportRequest,
     EvaluateLiveAnswerRequest,
+    QuestionConceptsRequest,
     RateQuestionAnswerRequest,
 )
 import io
@@ -88,7 +89,7 @@ from app.services.video_extract import extract_frames
 from app.services.voice_tone import analyze_voice_tone
 from app.services.livekit_service import generate_livekit_token
 from app.services.question_generator import generate_suggested_questions
-from app.services.answer_evaluator import evaluate_live_answer
+from app.services.answer_evaluator import derive_expected_concepts, evaluate_live_answer
 from app.services.consolidated_report import (
     build_consolidated_report,
     build_consolidated_report_pdf,
@@ -1649,6 +1650,20 @@ def evaluate_candidate_live_answer(
         job_context=job_context,
     )
     return evaluation
+
+
+@router.post("/{session_id}/question-concepts")
+def derive_question_concepts(
+    session_id: uuid.UUID,
+    payload: QuestionConceptsRequest,
+    session: InterviewSession = Depends(require_interviewer_token),
+    db: Session = Depends(get_db),
+):
+    """Derives expected concepts for an interviewer's OWN (free-text) question, so live answer
+    evaluation can score against it the same way it does for AI-suggested questions."""
+    job = db.get(Job, session.job_id) if session.job_id else None
+    job_context = f"{job.title} ({', '.join(job.required_skills)})" if job else "Technical Role"
+    return {"expected_concepts": derive_expected_concepts(payload.question_text, job_context)}
 
 
 @router.post("/{session_id}/rate-question-answer")
