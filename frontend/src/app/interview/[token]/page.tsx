@@ -693,6 +693,8 @@ function InterviewRecorder({
   const [muteRequested, setMuteRequested] = useState(false);
   const [isFullscreenOn, setIsFullscreenOn] = useState(false);
   const [proctoringWarning, setProctoringWarning] = useState<string | null>(null);
+  // Transient candidate-facing toast when a second voice is detected (auto-dismissed).
+  const [secondVoiceNotice, setSecondVoiceNotice] = useState<string | null>(null);
   // Screen sharing is opt-in: from the pre-join dialog, from the button below, or by
   // accepting the interviewer's ask. The stream is owned by this component.
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -1147,7 +1149,15 @@ function InterviewRecorder({
               const voiceActiveRatio =
                 voiceSamples.filter((v) => v.active).length / voiceSamples.length;
               const maxMouthOpen = Math.max(...mouthSamples.map((m) => m.open));
-              if (voiceActiveRatio >= VOICE_RATIO_MIN && maxMouthOpen <= MOUTH_MOVING_MAX) {
+              // Gaze corroboration: only flag when the candidate is ALSO looking away from the
+              // screen. Someone being fed answers looks away/down to listen or read; innocent
+              // background noise (a TV, the next room) happens while the candidate stays engaged
+              // with the screen — so that case is deliberately NOT flagged.
+              if (
+                voiceActiveRatio >= VOICE_RATIO_MIN &&
+                maxMouthOpen <= MOUTH_MOVING_MAX &&
+                result.gazeOffScreen
+              ) {
                 lipMismatchStreak++;
                 if (lipMismatchStreak >= 2 && !lipMismatchReported) {
                   lipMismatchReported = true;
@@ -1157,9 +1167,16 @@ function InterviewRecorder({
                       reason: "voice_without_lip_movement",
                       voice_active_ratio: Number(voiceActiveRatio.toFixed(2)),
                       max_mouth_open: Number(maxMouthOpen.toFixed(3)),
+                      gaze_off_screen: true,
                     },
                     LIP_MISMATCH_WEIGHT,
                   );
+                  // Let the candidate know (deterrent + a fair chance for an innocent one to fix a
+                  // noisy room). Auto-dismisses like a toast.
+                  setSecondVoiceNotice(
+                    "We detected another voice while you were looking away. Please make sure you're alone in a quiet room.",
+                  );
+                  setTimeout(() => setSecondVoiceNotice(null), 6000);
                 }
               } else {
                 lipMismatchStreak = 0;
@@ -1329,6 +1346,15 @@ function InterviewRecorder({
         <p className="text-sm text-zinc-500">
           Live call below — stay on this tab and answer the questions you&apos;re asked.
         </p>
+      )}
+      {secondVoiceNotice && (
+        <div
+          role="status"
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md px-4 py-3 rounded-xl bg-amber-500 text-white shadow-lg text-sm font-medium flex items-start gap-2"
+        >
+          <span aria-hidden="true">🔊</span>
+          <span>{secondVoiceNotice}</span>
+        </div>
       )}
       {proctoringWarning && (
         <div className="w-full max-w-2xl px-4 py-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-sm">

@@ -402,8 +402,16 @@ docker compose up -d
   mouth-openness. When the mic carries sustained voice (>= `VOICE_RATIO_MIN` of a 2s window above an
   RMS floor) while the candidate's mouth stays shut (`jawOpen` <= `MOUTH_MOVING_MAX` the whole
   window), and that holds across two detection frames (~2.8s), it emits `second_voice` with weight 8
-  and meta `{reason: "voice_without_lip_movement", voice_active_ratio, max_mouth_open}`. Catches a
-  second person answering off-screen or audio piped in while the candidate's lips don't match.
+  and meta `{reason, voice_active_ratio, max_mouth_open, gaze_off_screen}`. Catches a second person
+  answering off-screen or audio piped in while the candidate's lips don't match.
+- **Gaze corroboration (false-positive guard):** it only flags when the candidate is ALSO looking
+  away/off-screen during the window. Someone being fed answers looks away/down to listen or read;
+  innocent background noise (a TV, the next room) happens while the candidate stays engaged with the
+  screen, so that case is deliberately NOT flagged. Uses `gazeOffScreen` from the same detection frame.
+- **Toasts:** the candidate gets a transient amber toast ("another voice detected while you were
+  looking away - make sure you're alone") - a deterrent and a fair chance for an innocent candidate to
+  fix a noisy room. The interviewer gets the existing critical-signal toast automatically (`second_voice`
+  is already in `CRITICAL_SIGNAL_TYPES` → "Second voice detected"); it just never fired before.
 - **How:** Reuses infra already on the page - the MediaPipe FaceLandmarker (already running for gaze;
   now also reads the `jawOpen` blendshape) and the proctoring mic stream (a new Web Audio AnalyserNode
   measures RMS loudness). No new model, no server cost, runs in-browser. A muted mic yields silence so
