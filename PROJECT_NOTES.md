@@ -396,6 +396,17 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-01 — Docs: plain-English "Candidate Scoring Guide" for HR (web + PDF)
+- **What:** Added an HR-facing explainer of how the four scorecard read-outs are produced — AI Fit
+  (Resume), Interview Score (with the two-pass Knowledge/Articulation walkthrough, the fixed-math
+  fairness point, the mismatch flags, and confidence), Cheating Risk, and the human Interviewer Read —
+  in plain terms, emphasising that scores are advisory and a human always decides.
+- **Files:** `docs/candidate-scoring-guide.html` (the source / shareable web version),
+  `docs/candidate-scoring-guide.pdf` (downloadable 2-page handout), `docs/candidate-scoring-guide.pdf.gen.py`
+  (fpdf2 generator — regenerate the PDF with `backend/env` python after editing the content).
+- **Why:** HR needed something they can read and share to understand what the scores mean.
+- **Verification:** PDF generated via fpdf2 (2 pages, valid, text extracts cleanly). No app code changed.
+
 ### 2026-11-28 — Fix: muting the interviewer mic didn't stop live transcription
 - **What:** Muting the interviewer's mic stopped the WebRTC call and the audio-only recorder, but the
   **live transcription kept capturing and transcribing** — because `useRealtimeTranscribe` (and the
