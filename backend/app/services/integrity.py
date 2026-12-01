@@ -115,12 +115,32 @@ def fuse_signals(events: list[SignalEvent]) -> list[dict]:
         if not distinct_types:
             continue
 
-        base_severity = sum(
-            max(MIN_SIGNAL_WEIGHT, min(MAX_SIGNAL_WEIGHT, e.weight)) for e in scored_events
-        )
+        # Count each signal TYPE once per cluster, using that type's representative (highest,
+        # clamped) weight — NOT the sum of every raw event. The benign webcam detectors,
+        # excessive_motion above all, fire dozens of times inside a single 5s window; summing
+        # every event let one window's severity rocket past 100 (e.g. a real second-voice
+        # window measured 138), so every flagged interview floored at 0 and a minor issue was
+        # indistinguishable from sustained cheating. Collapsing to one weight per type keeps the
+        # 0-100 scale meaningful while still letting genuinely repeated, distinct events across
+        # DIFFERENT windows accumulate over the session.
+        weight_by_type: dict[SignalType, float] = {}
+        for e in scored_events:
+            w = max(MIN_SIGNAL_WEIGHT, min(MAX_SIGNAL_WEIGHT, e.weight))
+            weight_by_type[e.signal_type] = max(weight_by_type.get(e.signal_type, 0.0), w)
+        base_severity = sum(weight_by_type.values())
 
-        # A single low-signal-alone type in isolation is not flag-worthy.
-        if distinct_types.issubset(LOW_SIGNAL_ALONE) and len(distinct_types) == 1:
+        # A cluster made up ONLY of benign-when-alone signals is not flag-worthy, even when
+        # several of them co-occur. These signals (fidgeting -> excessive_motion, glancing
+        # around -> gaze_off_screen, looking at the keyboard -> sustained_downward_gaze) fire
+        # hundreds of times in an ordinary interview and overlap constantly inside the 5s
+        # window, so the old "only skip when exactly one benign type is present" rule let any
+        # two of them compound into a real flag. Summed over an interview that floored the
+        # score at 0 (max Cheating Risk) for normal webcam behaviour. A flag now requires at
+        # least one genuinely strong signal in the window (second voice/face, tab switch,
+        # copy/paste, AI extension, location mismatch, ...); the benign signals still add their
+        # weight WHEN a strong one anchors the cluster (eyes down DURING a tab switch is
+        # legitimately worse than either alone).
+        if distinct_types.issubset(LOW_SIGNAL_ALONE):
             continue
 
         # Multiple distinct signal types together compound severity — this is the fusion.

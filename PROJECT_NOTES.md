@@ -396,6 +396,33 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-01 — Fix Cheating Risk saturating at 100 (integrity score flooring at 0) for normal interviews
+- **What:** Two calibration fixes in signal fusion so the integrity score (shown to HR as
+  Cheating Risk = 100 − integrity) stops reading near-max risk on honest interviews:
+  1. A cluster made up ONLY of benign-when-alone signals (`excessive_motion`, `gaze_off_screen`,
+     `sustained_downward_gaze`, `window_blur`, `devtools_open`, `screen_share_never`) no longer
+     becomes a flag, regardless of how many co-occur. The old rule only skipped when exactly ONE
+     benign type was present, so any two benign types in the same 5s window compounded into a flag.
+  2. `base_severity` now counts each signal TYPE once per cluster (its highest clamped weight)
+     instead of summing every raw event, so hundreds of `excessive_motion` events in one window
+     can't stack unbounded weight.
+- **Why:** On real data 7/10 scored sessions read Cheating Risk 100/100. Cause was noise, not
+  cheating: the candidate-side detectors fired ~773 `excessive_motion` + gaze events across
+  interviews; overlapping within the 5s window they compounded, and when a strong signal did anchor
+  a window the benign volume pushed a single flag to severity 116–138 (ceiling is 100), so every
+  flagged interview floored at 0. A flag now requires a genuinely strong signal (second voice/face,
+  tab switch, copy/paste, AI extension, location/display mismatch) and benign signals only amplify a
+  real one. The frontend still over-emits `excessive_motion` — debounce is a separate follow-up (not
+  required for correct scoring once this fix is in).
+- **Files:** `backend/app/services/integrity.py` (`fuse_signals` benign-only skip + per-type
+  `base_severity`).
+- **Verification:** Dry-ran new `fuse_signals`/`compute_integrity_score` over all stored
+  `signal_events` (read-only, nothing written). Risk distribution went from a flat 76–100 (mostly
+  100) to a sensible 0–70 spread: sessions with real second-voice/AI-extension signals rank highest,
+  noisy-but-honest ones drop to the low teens, clean ones stay ~0. Backend reloaded `integrity.py`
+  cleanly (uvicorn `--reload`), so new interviews score with the fix. Existing saved scores unchanged
+  (re-score not yet run).
+
 ### 2026-12-01 — Interviewer can "ask my own question" with live scoring (AI-derived expected concepts)
 - **What:** Live answer evaluation + per-question rating were tied to the `activeQuestion`, which
   could only be set by clicking an AI-suggested question — so an interviewer's OWN (improvised)
