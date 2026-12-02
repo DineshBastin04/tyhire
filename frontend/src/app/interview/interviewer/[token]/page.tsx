@@ -161,6 +161,28 @@ function describeCriticalSignal(signal: LiveSignalEvent): string {
   return label;
 }
 
+/** A short, accurate banner header per signal — the old UI showed "External tool detected"
+ * for every critical signal, which is plainly wrong for a second voice/face or a candidate
+ * glancing away. HR needs to read the toast at a glance and know WHAT it is. */
+function toastHeader(signalType: SignalType): string {
+  switch (signalType) {
+    case "second_voice":
+    case "second_face":
+    case "voice_mismatch":
+      return "Possible second person";
+    case "tab_switch":
+    case "window_blur":
+      return "Candidate navigated away";
+    case "sustained_downward_gaze":
+    case "teleprompter_reading":
+      return "Candidate looking off-screen";
+    case "external_display_detected":
+      return "External display connected";
+    default:
+      return "External tool detected";
+  }
+}
+
 function formatOffset(ms: number): string {
   const totalSeconds = Math.max(0, Math.round(ms / 1000));
   const minutes = Math.floor(totalSeconds / 60);
@@ -237,7 +259,7 @@ export default function InterviewerCapturePage() {
   // Toasts raised over the call itself. The banner above the grid is the standing record;
   // this is what actually catches the eye of someone looking at the candidate rather than
   // at the page furniture.
-  const [alertToasts, setAlertToasts] = useState<{ key: string; text: string }[]>([]);
+  const [alertToasts, setAlertToasts] = useState<{ key: string; text: string; signal_type: SignalType }[]>([]);
   // Signals already toasted. The live feed is re-fetched whole every 3s, so without this
   // every poll would re-raise the same alert forever.
   const toastedSignalsRef = useRef<Set<string>>(new Set());
@@ -369,7 +391,11 @@ export default function InterviewerCapturePage() {
   useEffect(() => {
     const fresh = liveSignals
       .filter((s) => CRITICAL_SIGNAL_TYPES.has(s.signal_type))
-      .map((s) => ({ key: `${s.signal_type}:${s.session_offset_ms}`, text: describeCriticalSignal(s) }))
+      .map((s) => ({
+        key: `${s.signal_type}:${s.session_offset_ms}`,
+        text: describeCriticalSignal(s),
+        signal_type: s.signal_type,
+      }))
       .filter((t) => !toastedSignalsRef.current.has(t.key));
 
     if (fresh.length === 0) return;
@@ -1067,7 +1093,7 @@ export default function InterviewerCapturePage() {
                       </span>
                       <div className="min-w-0 flex-1">
                         <p className="text-[11px] font-bold uppercase tracking-wider text-red-100">
-                          External tool detected
+                          {toastHeader(toast.signal_type)}
                         </p>
                         <p className="text-xs font-semibold leading-snug break-words">{toast.text}</p>
                       </div>

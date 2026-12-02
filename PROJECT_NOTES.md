@@ -396,6 +396,20 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-02 — Interviewer alert toasts: accurate per-signal header (not always "External tool detected")
+- **What:** The live interviewer panel already raised a red toast over the call for critical signals
+  (incl. `second_voice` / `second_face`, polled from `live-signals` every 3s), but every toast used
+  the hardcoded header "External tool detected" — misleading for a second person or a candidate
+  glancing away. Added `toastHeader(signalType)` so the banner reads accurately: second voice/face/
+  voice-mismatch → "Possible second person"; tab switch / window blur → "Candidate navigated away";
+  sustained downward gaze / teleprompter → "Candidate looking off-screen"; external display →
+  "External display connected"; everything else keeps "External tool detected". The detail line
+  underneath (e.g. the signal's reason) was already shown.
+- **Why:** HR needs to read the alert at a glance and know WHAT it is; a second-voice alert labelled
+  "External tool detected" obscured the one signal that matters most.
+- **Files:** `frontend/src/app/interview/interviewer/[token]/page.tsx` (`toastHeader` helper; toast
+  objects now carry `signal_type`; banner header uses it).
+
 ### 2026-12-02 — Generate the JD from ALL the role details, not just the title; move JD field to the bottom
 - **What:** "Suggest with AI" previously sent only the job title to `/jobs/suggest`, so the drafted
   JD ignored the skills, experience, work mode, locations and notice period HR had entered. Now the
