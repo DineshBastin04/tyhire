@@ -186,6 +186,9 @@ export default function JobForm({
 
   const [title, setTitle] = useState(defaultValues?.title ?? "");
   const [jdText, setJdText] = useState(defaultValues?.jd_text ?? "");
+  // Free-text requirements the AI builds the JD around, alongside the structured fields
+  // below. A drafting aid only — not persisted on the job itself.
+  const [requirementsNotes, setRequirementsNotes] = useState("");
   const [requiredSkills, setRequiredSkills] = useState(
     (defaultValues?.required_skills ?? []).join(", ")
   );
@@ -341,21 +344,41 @@ export default function JobForm({
   }
 
   async function handleSuggest() {
+    // The JD is now built from the role details, not the title alone — so the details that
+    // drive it must be present before we generate. Each message lands under its own field.
+    const need: Record<string, string> = {};
     if (!title.trim()) {
-      // Under Title, because that is the field that needs attention — not under the
-      // button that was pressed, and not at the bottom of the form.
-      setFieldErrors((prev) => ({
-        ...prev,
-        title: "Enter a job title first — the suggestion is built from it.",
-      }));
+      need.title = "Enter a job title first — the JD is built from the details here.";
+    }
+    if (requiredSkillsEmpty) {
+      need.required_skills = "Add the required skills first — the JD is built from them.";
+    }
+    if (!minYears.trim()) {
+      need.min_years_experience = "Enter the minimum years of experience first.";
+    }
+    if (!maxNoticeDays.trim()) {
+      need.max_notice_period_days = "Enter the max notice period first.";
+    }
+    if (Object.keys(need).length > 0) {
+      setFieldErrors((prev) => ({ ...prev, ...need }));
+      setSuggestError("Fill in the required details above, then generate the JD from them.");
+      focusFirstError(need);
       return;
     }
+
     setSuggestError(null);
     setSuggesting(true);
     try {
       const result = await postJson<SuggestResponse>("/jobs/suggest", {
         title,
         draft_jd_text: jdText.trim() || null,
+        requirements_notes: requirementsNotes.trim() || null,
+        required_skills: splitList(requiredSkills),
+        level,
+        work_mode: workMode,
+        min_years_experience: minYears ? Number(minYears) : null,
+        allowed_locations: splitList(allowedLocations),
+        max_notice_period_days: maxNoticeDays ? Number(maxNoticeDays) : null,
       });
       setJdText(result.jd_text);
       setRequiredSkills(result.required_skills.join(", "));
@@ -475,44 +498,6 @@ export default function JobForm({
           }}
           aria-invalid={!!fieldErrors.title}
           className={`input ${fieldErrors.title ? "border-red-500" : ""}`}
-        />
-      </Field>
-
-      <Field label="Job description" required error={fieldErrors.jd_text}>
-        <div className="flex items-center justify-between mb-1">
-          {/* "or leave blank" read as though the field were optional, directly under a
-            * label marked required — the two said opposite things. It is the textarea that
-            * can start empty, not the saved job. */}
-          <span className="text-xs text-zinc-500">
-            Paste your own JD, or use Suggest with AI to draft one from the title.
-          </span>
-          <button
-            type="button"
-            onClick={handleSuggest}
-            disabled={suggesting}
-            className="btn-outline text-xs px-2 py-1 disabled:opacity-40"
-          >
-            {suggesting ? "Thinking…" : jdText.trim() ? "Improve with AI" : "Suggest with AI"}
-          </button>
-        </div>
-        {/* Beside the button that failed, not at the foot of the form. */}
-        {suggestError ? (
-          <p className="text-sm font-medium text-red-600 mb-1" role="alert">
-            {suggestError}
-          </p>
-        ) : null}
-        <textarea
-          required
-          data-field="jd_text"
-          rows={6}
-          value={jdText}
-          onChange={(e) => {
-            setJdText(e.target.value);
-            if (fieldErrors.jd_text) setFieldErrors((p) => ({ ...p, jd_text: "" }));
-          }}
-          aria-invalid={!!fieldErrors.jd_text}
-          className={`input ${fieldErrors.jd_text ? "border-red-500" : ""}`}
-          placeholder="Paste the JD here — this is what candidates are scored against."
         />
       </Field>
 
@@ -721,6 +706,66 @@ export default function JobForm({
             Lakhs per annum, decimals welcome — 5.5 to 11.3 means ₹5,50,000 to ₹11,30,000.
             Candidates whose expected salary is above the max are knocked out.
           </p>
+        </Field>
+      </div>
+
+      {/* Job description — placed AFTER the role details on purpose, so HR fills in the
+        * title, skills, experience, work mode, locations and notice period first, then
+        * generates a JD built from ALL of them (not just the title). */}
+      <div className="space-y-3 rounded-md border border-emerald-200 bg-emerald-50/40 p-3">
+        <p className="text-xs font-semibold text-emerald-900 uppercase tracking-wide">
+          Job description
+        </p>
+        <Field label="Key responsibilities & requirements (notes for the AI draft)">
+          <textarea
+            rows={3}
+            value={requirementsNotes}
+            onChange={(e) => setRequirementsNotes(e.target.value)}
+            className="input bg-surface"
+            placeholder="e.g. Owns the payments service end to end; must have led a small team; fintech domain a plus."
+          />
+          <p className="text-xs text-zinc-500 mt-1">
+            Optional. The AI builds the JD from the title, skills, experience, work mode,
+            locations and notice period above — add anything extra here.
+          </p>
+        </Field>
+        <Field label="Job description" required error={fieldErrors.jd_text}>
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-xs text-zinc-500">
+              Fill in the details above, then generate the JD from them — or paste your own.
+            </span>
+            <button
+              type="button"
+              onClick={handleSuggest}
+              disabled={suggesting}
+              className="btn-outline text-xs px-2 py-1 disabled:opacity-40"
+            >
+              {suggesting
+                ? "Generating…"
+                : jdText.trim()
+                  ? "Regenerate from details"
+                  : "Generate JD from details"}
+            </button>
+          </div>
+          {/* Beside the button that failed, not at the foot of the form. */}
+          {suggestError ? (
+            <p className="text-sm font-medium text-red-600 mb-1" role="alert">
+              {suggestError}
+            </p>
+          ) : null}
+          <textarea
+            required
+            data-field="jd_text"
+            rows={6}
+            value={jdText}
+            onChange={(e) => {
+              setJdText(e.target.value);
+              if (fieldErrors.jd_text) setFieldErrors((p) => ({ ...p, jd_text: "" }));
+            }}
+            aria-invalid={!!fieldErrors.jd_text}
+            className={`input bg-surface ${fieldErrors.jd_text ? "border-red-500" : ""}`}
+            placeholder="Paste the JD here — this is what candidates are scored against."
+          />
         </Field>
       </div>
 

@@ -248,6 +248,16 @@ class JobDeleteRequest(BaseModel):
 class JobSuggestRequest(BaseModel):
     title: str
     draft_jd_text: Optional[str] = None
+    # The rest of the role's details, so the AI drafts a JD from ALL of them, not just the
+    # title. Every field is optional — the endpoint degrades gracefully if the form sends a
+    # partial set — but the frontend gates generation on the required ones being present.
+    requirements_notes: Optional[str] = Field(default=None, max_length=4000)
+    required_skills: list[str] = []
+    level: Optional[JobLevel] = None
+    work_mode: Optional[WorkMode] = None
+    min_years_experience: Optional[float] = Field(default=None, ge=0)
+    allowed_locations: list[str] = []
+    max_notice_period_days: Optional[int] = Field(default=None, ge=0)
 
 
 class JobSuggestResponse(BaseModel):

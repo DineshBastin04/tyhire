@@ -49,7 +49,17 @@ def create_job(
 @router.post("/suggest", response_model=JobSuggestResponse)
 def suggest_job(payload: JobSuggestRequest):
     try:
-        return suggest_job_description(payload.title, payload.draft_jd_text)
+        return suggest_job_description(
+            payload.title,
+            payload.draft_jd_text,
+            requirements_notes=payload.requirements_notes,
+            required_skills=payload.required_skills,
+            level=payload.level.value if payload.level else None,
+            work_mode=payload.work_mode.value if payload.work_mode else None,
+            min_years_experience=payload.min_years_experience,
+            allowed_locations=payload.allowed_locations,
+            max_notice_period_days=payload.max_notice_period_days,
+        )
     except Exception as exc:  # noqa: BLE001 - OpenAI errors, a missing tool call, bad JSON, etc.
         raise HTTPException(
             status_code=502,

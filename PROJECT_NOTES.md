@@ -396,6 +396,26 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-02 — Generate the JD from ALL the role details, not just the title; move JD field to the bottom
+- **What:** "Suggest with AI" previously sent only the job title to `/jobs/suggest`, so the drafted
+  JD ignored the skills, experience, work mode, locations and notice period HR had entered. Now the
+  request carries the full context and the model is told to write a JD consistent with every detail.
+  Added an optional free-text "Key responsibilities & requirements" notes box. Reordered the form so
+  the JD block sits at the BOTTOM (after title → skills → level/work-mode → min-years/locations/
+  notice/salary), so HR fills the details first, then generates. Generation is gated: the button
+  refuses until title, required skills, min years experience and max notice period are filled, and
+  focuses the first missing field. Button relabelled "Generate JD from details" / "Regenerate from
+  details".
+- **Why:** A JD built from the title alone was generic and ignored the recruiter's actual
+  requirements — the details were already captured on the form but never reached the model.
+- **Files:** `backend/app/services/jd_suggestion.py` (`_format_details` + context-driven prompts),
+  `backend/app/schemas/job.py` (`JobSuggestRequest` gains requirements_notes/required_skills/level/
+  work_mode/min_years_experience/allowed_locations/max_notice_period_days),
+  `backend/app/api/v1/jobs.py` (pass the new fields through),
+  `frontend/src/components/JobForm.tsx` (notes box, reorder, gated `handleSuggest`).
+- **Verification:** Backend schema + `_format_details` dry-run assembles a correct labelled block
+  from all fields; `/jobs/new` recompiled to 200 with no error overlay. Backend auto-reloaded.
+
 ### 2026-12-01 — Fix Cheating Risk saturating at 100 (integrity score flooring at 0) for normal interviews
 - **What:** Two calibration fixes in signal fusion so the integrity score (shown to HR as
   Cheating Risk = 100 − integrity) stops reading near-max risk on honest interviews:
