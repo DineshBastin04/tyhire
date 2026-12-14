@@ -13,6 +13,7 @@ import DeviceSetupDialog, {
 import { GAZE_TONE } from "@/components/EyeTrackingOverlay";
 import type { GazeStatus } from "@/lib/eyeGazeTracker";
 import LiveTranscriptFeed from "@/components/LiveTranscriptFeed";
+import ScoreBar from "@/components/ScoreBar";
 import { useLiveSpeech, type LiveTranscriptItem } from "@/lib/useLiveSpeech";
 import { useRealtimeTranscribe } from "@/lib/useRealtimeTranscribe";
 import { exitFullscreen, isFullscreenActive, onFullscreenChange } from "@/lib/fullscreen";
@@ -220,6 +221,12 @@ export default function InterviewerCapturePage() {
   const [derivingConcepts, setDerivingConcepts] = useState(false);
   const [evaluatingAnswer, setEvaluatingAnswer] = useState(false);
   const [ratedQuestions, setRatedQuestions] = useState<RatedQuestion[]>([]);
+  // Live per-question accuracy scores captured automatically from each evaluate-live-answer
+  // result (keyed by question id, latest answer to a question wins). This is what the top
+  // "Live answer performance" bar averages. Kept client-side only for now — un-rated auto
+  // scores aren't persisted, so a mid-interview refresh rehydrates only the rated ones (from
+  // ratedQuestions / qa-evaluations), which is an accepted v1 limitation.
+  const [autoScores, setAutoScores] = useState<Record<string, number>>({});
 
   // Consolidated scorecard post-meeting state
   const [showScorecard, setShowScorecard] = useState(false);
@@ -489,6 +496,14 @@ export default function InterviewerCapturePage() {
         { "X-Interviewer-Token": session.interviewer_join_token ?? "" }
       );
       setActiveEvaluation(evalResult);
+      // Feed the running performance bar: only scored (question-mode) answers count, keyed by
+      // the question so a re-answer replaces rather than double-counts. Free-form answers have
+      // a null score and are skipped.
+      if (evalResult.mode === "question" && evalResult.accuracy_score != null && activeQuestion?.id) {
+        const qid = activeQuestion.id;
+        const score = evalResult.accuracy_score;
+        setAutoScores((prev) => ({ ...prev, [qid]: score }));
+      }
     } catch {
       // Degrade gracefully
     } finally {
@@ -902,6 +917,23 @@ export default function InterviewerCapturePage() {
   const latestSentiment = sentimentSamples.length > 0 ? sentimentSamples[0] : null;
   const criticalSignals = liveSignals.filter((s) => CRITICAL_SIGNAL_TYPES.has(s.signal_type));
 
+  // Running "Live answer performance" = mean of each question's latest accuracy score.
+  // Built fresh each render by merging the persisted rated scores (survive a refresh) with the
+  // live auto scores (freshest, win on overlap). Mirrors the server's post-call Q&A mean
+  // (consolidated_report.py), so this live number and the final scorecard agree.
+  const scoresByQuestion: Record<string, number> = {};
+  for (const q of ratedQuestions) {
+    if (q.question_id && typeof q.accuracy_score === "number") {
+      scoresByQuestion[q.question_id] = q.accuracy_score;
+    }
+  }
+  for (const qid in autoScores) scoresByQuestion[qid] = autoScores[qid];
+  const perfScores = Object.values(scoresByQuestion);
+  const scoredCount = perfScores.length;
+  const livePerformance = scoredCount
+    ? Math.round(perfScores.reduce((a, b) => a + b, 0) / scoredCount)
+    : null;
+
   return (
     <div className="flex flex-col min-h-screen bg-zinc-50 text-zinc-900 font-sans">
       {/* Top Header with TyHire Logo */}
@@ -1028,6 +1060,22 @@ export default function InterviewerCapturePage() {
         </div>
       ) : (
         <>
+        {/* Always-visible live answer-performance bar. Pinned above everything so the
+            interviewer sees how the candidate is tracking overall without opening a tab — it
+            rises as answers score well and settles down as they don't. Advisory review aid,
+            not a pass/fail. */}
+        <div className="px-4 pt-3 max-w-[1600px] w-full mx-auto">
+          <ScoreBar
+            score={livePerformance}
+            label="Live answer performance"
+            sublabel={
+              scoredCount
+                ? `avg of ${scoredCount} scored answer${scoredCount === 1 ? "" : "s"}`
+                : "waiting for the first answer"
+            }
+            caption="Running average of answer accuracy so far — a review aid that updates as the candidate answers. Not a hire/reject decision."
+          />
+        </div>
         {/* Live proctoring alert. Deliberately outside the tab panels: these were only
             visible inside the Signals tab, and during a live call the interviewer is
             almost always on AI Questions — so "the candidate is running an AI assistant

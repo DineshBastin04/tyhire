@@ -396,6 +396,107 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-14 — Live "answer performance" progress bar on the interviewer panel (v1: accuracy only)
+- **What:** Added an always-visible bar pinned at the top of the interviewer panel showing a
+  running 0–100 "Live answer performance" score that rises/settles as the candidate answers.
+  It averages the per-answer `accuracy_score` the panel already receives from
+  `POST /interviews/{id}/evaluate-live-answer`, keyed per question (latest answer to a question
+  wins, so a re-answer replaces rather than double-counts). New reusable `ScoreBar` component.
+- **Why:** HR had only a one-off `Accuracy: n/100` per answer and the overall aggregate only
+  appeared post-call. This gives an at-a-glance live read of how the candidate is tracking.
+- **Scope (v1, agreed with user):** accuracy only, frontend-only, no new ML. A deliberate first
+  step — later rounds add more parameters (behavioural signals, weighting) that move the bar.
+  Wording is "answer performance", NOT "confidence" (that word already means two other things:
+  `voice_tone.confidence_level` and the assessment-confidence `interview_confidence`). Framed as
+  an advisory review aid, not a hire/reject decision.
+- **How:** The bar's math mirrors the server's post-call Q&A mean (`consolidated_report.py`), so
+  the live number and the final scorecard agree. Scores are built fresh each render by merging
+  persisted rated scores (`ratedQuestions` / `qa-evaluations`, which survive a refresh) with the
+  live auto scores captured in `runAnswerEvaluation` (freshest, win on overlap). Free-form
+  answers (null score) are skipped.
+- **Known v1 limitation:** un-rated auto scores are client-side only, so a mid-interview refresh
+  rehydrates only the rated ones. Server-side persistence of live auto scores is deferred.
+- **Files:** `frontend/src/components/ScoreBar.tsx` (new, reusable color-banded bar);
+  `frontend/src/app/interview/interviewer/[token]/page.tsx` (`autoScores` state, capture in
+  `runAnswerEvaluation`, derived `livePerformance`/`scoredCount`, top strip render). Bar pattern
+  lifted from `frontend/src/app/jobs/[jobId]/compare/page.tsx` (`ScoreBlock`/`scoreTone`).
+- **Verified:** Host type-check clean (`tsc --noEmit`, exit 0, no `src/` errors). Live UI NOT yet
+  exercised — Docker Desktop was down at implementation time (dev server not running) and the
+  panel needs a real interviewer token. To confirm end-to-end: start the stack, open a live
+  interview, activate a question, have the candidate answer well then poorly, watch the bar move,
+  and check the live number matches the final scorecard's Interview Q&A score.
+
+### 2026-12-02 — Paste-a-JD → auto-fill the job form (reverse of "Suggest with AI")
+- **What:** Added a "Have a JD already? Auto-fill the form" box at the top of the create/edit
+  job form. HR pastes an existing job description and the AI extracts the structured fields —
+  title, required/good-to-have skills, min years, level, work mode, locations, notice period,
+  salary (LPA) — and pre-fills the form (and the JD box itself, if empty). New backend
+  endpoint `POST /jobs/extract`.
+- **Why:** The form could only go one way (fill fields → generate a JD). Most recruiters
+  already *have* a JD; typing all the structured fields out of it by hand is the slow part.
+  This is the single biggest time-saver on the page and reuses the existing OpenAI tooling.
+- **How:** `extract_job_fields(jd_text)` in `jd_suggestion.py` forces a tool call
+  (`EXTRACT_TOOL`) on the deterministic default (temperature 0) with a prompt that forbids
+  inventing values — anything the JD doesn't state comes back null/empty. The endpoint coerces
+  enum fields defensively (`_coerce_enum`: an unrecognised `level`/`work_mode` → None rather
+  than a 500) and returns `JobExtractResponse` (all fields optional; salary in LPA, matching
+  the form's inputs). The frontend only fills from non-empty values, so clicking it adds detail
+  and never blanks out something already typed.
+- **Files:** `backend/app/services/jd_suggestion.py` (`EXTRACT_TOOL`, `EXTRACT_PROMPT`,
+  `extract_job_fields`); `backend/app/schemas/job.py` (`JobExtractRequest`,
+  `JobExtractResponse`); `backend/app/api/v1/jobs.py` (`POST /jobs/extract`, `_coerce_enum`);
+  `frontend/src/components/JobForm.tsx` (paste box + `handleExtract`, `ExtractResponse` type).
+- **Verified:** In-container import of the endpoint/service/schemas; `_coerce_enum('Remote')` →
+  `WorkMode.remote`, junk → None; `JobExtractResponse` builds with partial data. Frontend
+  type-checks clean (only pre-existing `.next/dev/types` generated-file noise); `GET /jobs/new`
+  → 200. Live UI not exercised (behind HR login; credential read blocked).
+
+### 2026-12-02 — Live "who gets auto-declined" eligibility preview on the job form
+- **What:** Added an amber summary card under the eligibility fields that lists, in plain
+  English, the hard knockout filters the current form will apply (e.g. "Has less than 2 years
+  of experience", "Is based outside Bangalore, Chennai", "Expects more than 10 LPA", plus
+  campus cutoffs when enabled). Updates live as HR types. Frontend-only, no schema/API change.
+- **Why:** HR kept being surprised by candidates getting auto-declined (this is the same class
+  of confusion behind the salary-max=0 knockout and the Cheating-Risk=100 issues). The hard
+  filters were spread across several fields with no single view of their combined effect; this
+  shows the gate *before* posting.
+- **Accuracy:** Mirrors `services/knockout.py` exactly — only the salary **max** is a gate (not
+  the min), location is ignored for remote roles, a minimum of 0 years / 0 LPA is treated as
+  "no filter", and the footnote states that the notice/salary gates only fire once the
+  candidate's own figure is known.
+- **Files:** `frontend/src/components/JobForm.tsx` (`knockoutGates` built from form state +
+  the preview card).
+- **Verified:** Type-checks clean; `GET /jobs/new` → 200.
+
+### 2026-12-02 — Slim the job form's skills section from 4 fields to 2 (drop Core + Irrelevant)
+- **What:** The "Skill Relevancy & Categorization" block asked HR for four skill lists —
+  Required, Core/Mandatory, Secondary/Good-to-have, and Irrelevant/Out-of-Scope. Cut it to
+  two: **Required / must-have skills** (required) and **Good-to-have skills** (now optional).
+  Removed the Core input (it duplicated Required) and the Irrelevant input. `secondary_skills`
+  and `core_skills` are no longer rejected when empty in `JobCreate`/`JobUpdate` — they moved
+  from the "at least one skill" validator to the blank-tidy validator. The frontend no longer
+  sends `core_skills` / `irrelevant_skills`; on create they default to `[]`, on edit they're
+  left unchanged (absent field = no change in `JobUpdate`).
+- **Why:** HR asked "do we need these many fields?". Investigation showed the job's own
+  `irrelevant_skills` list is **never read by any scoring/analysis code** — the "penalized if
+  stuffed" promise is actually delivered by the scoring model independently detecting junk on
+  the résumé (`skills_breakdown.irrelevant_skills`, an LLM *output*), not by matching this
+  input list. Core/Mandatory heavily overlapped Required (both read as mandatory) and only fed
+  the scoring LLM as a redundant priority tier. Required is the load-bearing list — it drives
+  scoring, interview-question generation, the L1 phone screen, candidate comparison and JD
+  generation — so it stays.
+- **Scope / back-compat:** DB columns (`core_skills`, `irrelevant_skills`) and the scoring /
+  comparison code that reads them with a `[]` default were left untouched, so existing jobs
+  keep their stored values and nothing re-scores differently; new jobs simply omit them.
+- **Files:** `frontend/src/components/JobForm.tsx` (removed Core + Irrelevant inputs and their
+  state/validation; relabelled Required → "Required / must-have skills", Secondary →
+  "Good-to-have skills" (optional); trimmed `JobPayload` and `FIELD_ORDER`);
+  `backend/app/schemas/job.py` (`JobCreate` + `JobUpdate`: `core_skills`/`secondary_skills`
+  moved from `_require_at_least_one_skill` to `_drop_blank_entries`).
+- **Verified:** In-container `JobCreate(title, jd_text, required_skills=['Python'], …)` now
+  validates with `core_skills=[]`, `secondary_skills=[]` (previously raised). Frontend
+  recompiled; `GET /jobs/new` → 200. No stale references to the removed fields/state.
+
 ### 2026-12-02 — Interviewer alert toasts: accurate per-signal header (not always "External tool detected")
 - **What:** The live interviewer panel already raised a red toast over the call for critical signals
   (incl. `second_voice` / `second_face`, polled from `live-signals` every 3s), but every toast used
