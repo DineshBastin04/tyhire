@@ -34,9 +34,7 @@ export interface JobPayload {
   weight_education: number;
   weight_certifications: number;
   weight_communication: number;
-  core_skills: string[];
   secondary_skills: string[];
-  irrelevant_skills: string[];
   is_campus_drive: boolean;
   campus_min_cgpa: number | null;
   campus_allowed_batches: number[];
@@ -48,6 +46,19 @@ export interface JobPayload {
 interface SuggestResponse {
   jd_text: string;
   required_skills: string[];
+}
+
+interface ExtractResponse {
+  title: string | null;
+  required_skills: string[];
+  secondary_skills: string[];
+  min_years_experience: number | null;
+  level: JobLevel | null;
+  work_mode: WorkMode | null;
+  allowed_locations: string[];
+  max_notice_period_days: number | null;
+  salary_min_lpa: number | null;
+  salary_max_lpa: number | null;
 }
 
 function matchingStrictness(approve: number, decline: number): StrictnessKey {
@@ -183,6 +194,12 @@ export default function JobForm({
   // nowhere near the button that had just been pressed.
   const [suggestError, setSuggestError] = useState<string | null>(null);
   const [suggesting, setSuggesting] = useState(false);
+  // "Paste a JD to auto-fill" box at the top — the reverse of Suggest: read a JD the
+  // recruiter already has and populate the structured fields from it.
+  const [extractText, setExtractText] = useState("");
+  const [extracting, setExtracting] = useState(false);
+  const [extractNote, setExtractNote] = useState<string | null>(null);
+  const [extractError, setExtractError] = useState<string | null>(null);
 
   const [title, setTitle] = useState(defaultValues?.title ?? "");
   const [jdText, setJdText] = useState(defaultValues?.jd_text ?? "");
@@ -192,14 +209,12 @@ export default function JobForm({
   const [requiredSkills, setRequiredSkills] = useState(
     (defaultValues?.required_skills ?? []).join(", ")
   );
-  const [coreSkills, setCoreSkills] = useState(
-    (defaultValues?.core_skills ?? []).join(", ")
-  );
+  // One optional "good-to-have" list. The old Core/Mandatory and Irrelevant inputs were
+  // dropped — Core duplicated required_skills, and the job's irrelevant list was never read
+  // by scoring (the irrelevant-skills penalty comes from the model spotting junk on the
+  // résumé itself, not from matching this list).
   const [secondarySkills, setSecondarySkills] = useState(
     (defaultValues?.secondary_skills ?? []).join(", ")
-  );
-  const [irrelevantSkills, setIrrelevantSkills] = useState(
-    (defaultValues?.irrelevant_skills ?? []).join(", ")
   );
   const [level, setLevel] = useState<JobLevel>(defaultValues?.level ?? "experienced");
   const [workMode, setWorkMode] = useState<WorkMode>(defaultValues?.work_mode ?? "onsite");
@@ -252,8 +267,6 @@ export default function JobForm({
   // actually produce rather than against the raw text, so a lone comma (",") and a trailing
   // one ("Python,") are judged the same way the payload will be.
   const requiredSkillsEmpty = splitList(requiredSkills).length === 0;
-  const coreSkillsEmpty = splitList(coreSkills).length === 0;
-  const secondarySkillsEmpty = splitList(secondarySkills).length === 0;
 
   // Campus fields
   const [isCampusDrive, setIsCampusDrive] = useState(defaultValues?.is_campus_drive ?? false);
@@ -307,6 +320,43 @@ export default function JobForm({
     defaultValues?.decline_threshold ?? STRICTNESS_PRESETS.balanced.decline
   );
 
+  // Plain-English list of the HARD knockout filters the current form will apply — a
+  // candidate who matches any of these is auto-declined before the AI fit score is ever
+  // looked at (backend services/knockout.py). Built live from the eligibility fields so HR
+  // sees exactly what they're gating on. Mirrors the real rules precisely: only the salary
+  // MAX is a gate (not the min), location is skipped entirely for remote roles, and a
+  // minimum of 0 years / 0 LPA is "no filter" rather than a filter that catches everyone.
+  const knockoutGates: string[] = [];
+  const minYearsNum = minYears.trim() ? Number(minYears) : null;
+  if (minYearsNum != null && !isNaN(minYearsNum) && minYearsNum > 0) {
+    knockoutGates.push(`Has less than ${minYearsNum} years of experience`);
+  }
+  const previewLocations = splitList(allowedLocations);
+  if (workMode !== "remote" && previewLocations.length > 0) {
+    knockoutGates.push(`Is based outside ${previewLocations.join(", ")}`);
+  }
+  const noticeNum = maxNoticeDays.trim() ? Number(maxNoticeDays) : null;
+  if (noticeNum != null && !isNaN(noticeNum)) {
+    knockoutGates.push(`Needs more than ${noticeNum} days’ notice to join`);
+  }
+  if (salaryMaxRupees != null && salaryMaxRupees > 0) {
+    knockoutGates.push(`Expects more than ${salaryMax} LPA`);
+  }
+  if (isCampusDrive) {
+    const cgpaNum = campusMinCgpa.trim() ? Number(campusMinCgpa) : null;
+    if (cgpaNum != null && !isNaN(cgpaNum)) {
+      knockoutGates.push(`Campus — CGPA/score below ${cgpaNum}`);
+    }
+    const batches = splitList(campusAllowedBatches);
+    if (batches.length > 0) knockoutGates.push(`Campus — graduated outside ${batches.join(", ")}`);
+    const branches = splitList(campusAllowedBranches);
+    if (branches.length > 0) knockoutGates.push(`Campus — studied outside ${branches.join(", ")}`);
+    const backlogsNum = campusMaxBacklogs.trim() ? Number(campusMaxBacklogs) : null;
+    if (backlogsNum != null && !isNaN(backlogsNum)) {
+      knockoutGates.push(`Campus — more than ${backlogsNum} standing backlog${backlogsNum === 1 ? "" : "s"}`);
+    }
+  }
+
   function handleStrictnessChange(key: StrictnessKey) {
     setStrictness(key);
     if (key !== "custom") {
@@ -340,6 +390,77 @@ export default function JobForm({
     setUseCustomWeights(next);
     if (!next) {
       applyWeights(weightsFromPriorities(priorities));
+    }
+  }
+
+  async function handleExtract() {
+    if (!extractText.trim()) {
+      setExtractError("Paste a job description first.");
+      return;
+    }
+    setExtractError(null);
+    setExtractNote(null);
+    setExtracting(true);
+    try {
+      const r = await postJson<ExtractResponse>("/jobs/extract", { jd_text: extractText });
+      // Only ever fill FROM what the model actually found — an empty list or null is left
+      // alone, never used to blank out a field the recruiter has already typed. So clicking
+      // this adds detail, it can't erase work.
+      const filled: string[] = [];
+      if (r.title) {
+        setTitle(r.title);
+        filled.push("title");
+      }
+      if (r.required_skills?.length) {
+        setRequiredSkills(r.required_skills.join(", "));
+        filled.push("required skills");
+      }
+      if (r.secondary_skills?.length) {
+        setSecondarySkills(r.secondary_skills.join(", "));
+        filled.push("good-to-have skills");
+      }
+      if (r.min_years_experience != null) {
+        setMinYears(String(r.min_years_experience));
+        filled.push("min experience");
+      }
+      if (r.level) {
+        setLevel(r.level);
+        filled.push("level");
+      }
+      if (r.work_mode) {
+        setWorkMode(r.work_mode);
+        filled.push("work mode");
+      }
+      if (r.allowed_locations?.length) {
+        setAllowedLocations(r.allowed_locations.join(", "));
+        filled.push("locations");
+      }
+      if (r.max_notice_period_days != null) {
+        setMaxNoticeDays(String(r.max_notice_period_days));
+        filled.push("notice period");
+      }
+      if (r.salary_min_lpa != null) setSalaryMin(String(r.salary_min_lpa));
+      if (r.salary_max_lpa != null) setSalaryMax(String(r.salary_max_lpa));
+      if (r.salary_min_lpa != null || r.salary_max_lpa != null) filled.push("salary");
+      // The pasted JD is also the text candidates get scored against — drop it into the JD
+      // box too, but only if that box is still empty so a JD already written isn't replaced.
+      if (!jdText.trim()) {
+        setJdText(extractText.trim());
+        filled.push("job description");
+      }
+      // Whatever was just filled is no longer "missing" — clear stale red marks.
+      setFieldErrors({});
+      setExtractNote(
+        filled.length === 0
+          ? "Couldn't read any fields from that text — fill the form in by hand below."
+          : `Auto-filled: ${filled.join(", ")}. Review everything below before saving.`
+      );
+    } catch {
+      setExtractError(
+        "Could not read that job description right now — try again, or fill the form in by hand."
+      );
+    } finally {
+      setExtracting(false);
     }
   }
 
@@ -410,8 +531,6 @@ export default function JobForm({
         "Paste a job description, or use Suggest with AI to draft one from the title.";
     }
     if (requiredSkillsEmpty) problems.required_skills = SKILLS_MESSAGE;
-    if (coreSkillsEmpty) problems.core_skills = SKILLS_MESSAGE;
-    if (secondarySkillsEmpty) problems.secondary_skills = SKILLS_MESSAGE;
     if (salaryMaxZero) {
       problems.salary_band_max =
         "Maximum must be more than 0 LPA — a maximum of 0 knocks out every candidate who states an expected salary.";
@@ -432,9 +551,7 @@ export default function JobForm({
         title,
         jd_text: jdText,
         required_skills: splitList(requiredSkills),
-        core_skills: splitList(coreSkills),
         secondary_skills: splitList(secondarySkills),
-        irrelevant_skills: splitList(irrelevantSkills),
         level,
         work_mode: workMode,
         min_years_experience: minYears ? Number(minYears) : null,
@@ -485,6 +602,50 @@ export default function JobForm({
         required. Every other field can be left exactly as it is.
       </p>
 
+      {/* Reverse of "Suggest with AI": paste a JD you already have and let the model fill the
+        * structured fields below from it. Placed first because it's an alternative to typing
+        * the whole form by hand — do this, then review. It only ever fills from what the JD
+        * states, so it adds detail and never blanks out something already entered. */}
+      <div className="space-y-2 rounded-md border border-violet-200 bg-violet-50/50 p-3">
+        <p className="text-xs font-semibold text-violet-900 uppercase tracking-wide">
+          Have a JD already? Auto-fill the form
+        </p>
+        <p className="text-xs text-zinc-600">
+          Paste an existing job description and the AI reads the skills, experience, work mode,
+          locations, notice period and salary out of it into the fields below — then review and
+          adjust. Leave this empty to fill the form in by hand.
+        </p>
+        <textarea
+          rows={4}
+          value={extractText}
+          onChange={(e) => {
+            setExtractText(e.target.value);
+            if (extractError) setExtractError(null);
+          }}
+          className="input bg-surface"
+          placeholder="Paste the full job description here…"
+        />
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={handleExtract}
+            disabled={extracting || !extractText.trim()}
+            className="btn-outline text-xs px-3 py-1.5 disabled:opacity-40"
+          >
+            {extracting ? "Reading…" : "Auto-fill form from this JD"}
+          </button>
+        </div>
+        {extractError ? (
+          <p className="text-sm font-medium text-red-600" role="alert">
+            {extractError}
+          </p>
+        ) : extractNote ? (
+          <p className="text-xs font-medium text-violet-800" role="status">
+            {extractNote}
+          </p>
+        ) : null}
+      </div>
+
       <Field label="Title" required error={fieldErrors.title}>
         <input
           required
@@ -503,10 +664,10 @@ export default function JobForm({
 
       <div className="space-y-3 rounded-md border border-zinc-200 p-3 bg-zinc-50/50">
         <p className="text-xs font-semibold text-zinc-700 uppercase tracking-wide">
-          Skill Relevancy & Categorization
+          Skills
         </p>
         <Field
-          label="Required Skills (primary list, comma-separated)"
+          label="Required / must-have skills (comma-separated)"
           required
           error={skillsError("required_skills", requiredSkillsEmpty, requiredSkills)}
         >
@@ -524,56 +685,22 @@ export default function JobForm({
             }`}
             placeholder="Python, AWS, PostgreSQL"
           />
+          <p className="text-xs text-zinc-500 mt-1">
+            What candidates are scored against — also drives the interview questions and the
+            phone screen.
+          </p>
         </Field>
-        <div className="grid grid-cols-2 gap-3">
-          <Field
-            label="Core / Mandatory Skills"
-            required
-            error={skillsError("core_skills", coreSkillsEmpty, coreSkills)}
-          >
-            <input
-              required
-              data-field="core_skills"
-              value={coreSkills}
-              onChange={(e) => {
-                setCoreSkills(e.target.value);
-                if (fieldErrors.core_skills) setFieldErrors((p) => ({ ...p, core_skills: "" }));
-              }}
-              aria-invalid={!!skillsError("core_skills", coreSkillsEmpty, coreSkills)}
-              className={`input bg-surface text-xs ${
-                skillsError("core_skills", coreSkillsEmpty, coreSkills) ? "border-red-500" : ""
-              }`}
-              placeholder="FastAPI, Docker, SQL"
-            />
-          </Field>
-          <Field
-            label="Secondary / Good-to-have Skills"
-            required
-            error={skillsError("secondary_skills", secondarySkillsEmpty, secondarySkills)}
-          >
-            <input
-              required
-              data-field="secondary_skills"
-              value={secondarySkills}
-              onChange={(e) => {
-                setSecondarySkills(e.target.value);
-                if (fieldErrors.secondary_skills) setFieldErrors((p) => ({ ...p, secondary_skills: "" }));
-              }}
-              aria-invalid={!!skillsError("secondary_skills", secondarySkillsEmpty, secondarySkills)}
-              className={`input bg-surface text-xs ${
-                skillsError("secondary_skills", secondarySkillsEmpty, secondarySkills) ? "border-red-500" : ""
-              }`}
-              placeholder="Redis, Kubernetes, GraphQL"
-            />
-          </Field>
-        </div>
-        <Field label="Irrelevant / Out-of-Scope Skills (penalized if stuffed)">
+        <Field label="Good-to-have skills (comma-separated)">
           <input
-            value={irrelevantSkills}
-            onChange={(e) => setIrrelevantSkills(e.target.value)}
-            className="input bg-surface text-xs"
-            placeholder="Photoshop, Graphic Design, WordPress"
+            data-field="secondary_skills"
+            value={secondarySkills}
+            onChange={(e) => setSecondarySkills(e.target.value)}
+            className="input bg-surface"
+            placeholder="Redis, Kubernetes, GraphQL"
           />
+          <p className="text-xs text-zinc-500 mt-1">
+            Optional. A plus, not a requirement — candidates aren&apos;t penalized for missing these.
+          </p>
         </Field>
       </div>
 
@@ -707,6 +834,44 @@ export default function JobForm({
             Candidates whose expected salary is above the max are knocked out.
           </p>
         </Field>
+      </div>
+
+      {/* Live summary of the hard knockout filters built from the eligibility fields above
+        * (and the campus cutoffs, if enabled). These auto-decline a candidate BEFORE the AI
+        * fit score is considered — so this is the answer to "why was everyone rejected?". */}
+      <div className="rounded-md border border-amber-200 bg-amber-50/60 p-3">
+        <p className="text-xs font-semibold text-amber-900 uppercase tracking-wide mb-1.5">
+          Who gets auto-declined
+        </p>
+        {knockoutGates.length === 0 ? (
+          <p className="text-xs text-zinc-600">
+            No hard filters set yet — every candidate will be scored on fit and bucketed into
+            approve / review / decline, with none auto-declined on eligibility. Fill in the
+            minimum experience, locations, notice period or salary above to add filters.
+          </p>
+        ) : (
+          <>
+            <p className="text-xs text-zinc-700 mb-1.5">
+              A candidate is <strong>auto-declined before scoring</strong> if they match any of
+              these:
+            </p>
+            <ul className="space-y-1">
+              {knockoutGates.map((gate, i) => (
+                <li key={i} className="flex items-start gap-2 text-xs text-zinc-800">
+                  <span className="mt-0.5 text-amber-700" aria-hidden="true">
+                    ✕
+                  </span>
+                  <span>{gate}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-[11px] text-zinc-500 mt-2 leading-relaxed">
+              The notice-period and salary filters only apply once a candidate&apos;s own figure
+              is known (from their résumé or entered by HR). Remote roles ignore location
+              entirely. Everyone who clears these filters is then scored on fit.
+            </p>
+          </>
+        )}
       </div>
 
       {/* Job description — placed AFTER the role details on purpose, so HR fills in the
@@ -970,8 +1135,6 @@ const FIELD_ORDER = [
   "title",
   "jd_text",
   "required_skills",
-  "core_skills",
-  "secondary_skills",
   "min_years_experience",
   "max_notice_period_days",
   "salary_band_min",

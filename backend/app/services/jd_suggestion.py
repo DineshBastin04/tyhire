@@ -120,3 +120,93 @@ def suggest_job_description(
     return call_tool(
         system=system, user_content=user_content, tool=SUGGEST_TOOL, temperature=0.8, seed=None
     )
+
+
+# ── Reverse of the above: read a JD the recruiter already has and pull the structured
+# fields back out, so the whole form can be pre-filled from a paste instead of typed by
+# hand. Extraction, not generation — so it runs on the deterministic default (temperature 0)
+# and must never invent a value the JD does not state.
+EXTRACT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "record_extracted_job_fields",
+        "description": (
+            "Records the structured hiring fields pulled out of a pasted job description so a "
+            "recruiter's job form can be pre-filled."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "The role title as stated in the JD (e.g. 'Senior Backend Engineer'). Empty string if none is stated.",
+                },
+                "required_skills": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Must-have / required skills the JD mandates, most important first.",
+                },
+                "secondary_skills": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Nice-to-have / preferred / bonus skills the JD mentions as a plus, not a requirement.",
+                },
+                "min_years_experience": {
+                    "type": ["number", "null"],
+                    "description": "Minimum years of experience as a single number (e.g. '3-5 years' -> 3). Null if the JD states no minimum.",
+                },
+                "level": {
+                    "type": ["string", "null"],
+                    "enum": ["fresher", "experienced", None],
+                    "description": "'fresher' only if the JD is explicitly entry-level / 0 years / campus; otherwise 'experienced'. Null if genuinely unclear.",
+                },
+                "work_mode": {
+                    "type": ["string", "null"],
+                    "enum": ["remote", "hybrid", "onsite", None],
+                    "description": "Work mode if the JD states one; null if it does not.",
+                },
+                "allowed_locations": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Work locations/cities the JD names. Empty if none stated or the role is fully remote.",
+                },
+                "max_notice_period_days": {
+                    "type": ["integer", "null"],
+                    "description": "Maximum notice period in DAYS if the JD states one (e.g. 'immediate joiner' -> 0, '2 months' -> 60). Null if not mentioned.",
+                },
+                "salary_min_lpa": {
+                    "type": ["number", "null"],
+                    "description": "Minimum salary in LPA (lakhs per annum) as a number if the JD states a figure or range. Null if no salary is mentioned.",
+                },
+                "salary_max_lpa": {
+                    "type": ["number", "null"],
+                    "description": "Maximum salary in LPA (lakhs per annum). Null if no salary is mentioned.",
+                },
+            },
+            "required": ["required_skills"],
+        },
+    },
+}
+
+EXTRACT_PROMPT = (
+    "You extract structured hiring fields from a pasted job description so a recruiter's "
+    "form can be pre-filled. Fill each field ONLY from what the JD actually states or "
+    "clearly implies. This is the most important rule: if the JD does not mention something "
+    "— a salary, a location, a notice period, a years figure — leave that field null or an "
+    "empty list. Never invent a value to be helpful; a wrong pre-filled number is worse than "
+    "a blank the recruiter fills in themselves. Convert experience ranges to the minimum as "
+    "one number, notice periods to whole days, and salary to LPA numbers."
+)
+
+
+def extract_job_fields(jd_text: str) -> dict:
+    """Reads a complete JD and returns the structured fields for the create-job form.
+    Deterministic (uses call_tool's temperature-0 default): the same JD should always
+    pre-fill the form the same way. Raises OpenAIToolError on failure, which the endpoint
+    turns into a 502 — a failed extraction just means the recruiter fills the form by hand,
+    so nothing downstream depends on it succeeding."""
+    return call_tool(
+        system=EXTRACT_PROMPT,
+        user_content=f"Job description to extract fields from:\n\n{jd_text}",
+        tool=EXTRACT_TOOL,
+    )

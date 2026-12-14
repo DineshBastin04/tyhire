@@ -48,12 +48,19 @@ class JobCreate(BaseModel):
             raise ValueError("must not be empty or whitespace-only")
         return stripped
 
-    # Same rule as _reject_blank above, for the lists the form marks mandatory. A browser's
-    # `required` attribute is satisfied by a single space, and the form splits on commas and
-    # drops the empties — so " " passed validation on the way out and arrived here as [],
-    # and a job was created whose "mandatory" skills were silently nothing. Everything
-    # downstream then scored candidates against an empty required-skills list.
-    @field_validator("required_skills", "core_skills", "secondary_skills")
+    # Same rule as _reject_blank above, for required_skills — the one skill list the form
+    # marks mandatory. A browser's `required` attribute is satisfied by a single space, and
+    # the form splits on commas and drops the empties — so " " passed validation on the way
+    # out and arrived here as [], and a job was created whose "mandatory" skills were
+    # silently nothing. Everything downstream then scored candidates against an empty
+    # required-skills list.
+    #
+    # core_skills and secondary_skills used to be mandatory here too, but the form was
+    # simplified to a single must-have list (required_skills) plus an optional good-to-have
+    # list (secondary_skills); core_skills is no longer collected. Both are now optional and
+    # only get the blank-tidy below. Scoring reads them with a [] default, so an empty list
+    # is harmless, and old jobs keep whatever they already stored.
+    @field_validator("required_skills")
     @classmethod
     def _require_at_least_one_skill(cls, v: list[str]) -> list[str]:
         cleaned = [s.strip() for s in v if s and s.strip()]
@@ -64,7 +71,9 @@ class JobCreate(BaseModel):
     # The optional lists get the same tidy-up without the emptiness check: blank entries are
     # noise from a trailing comma, and they would otherwise be stored and later compared
     # against resume text as if someone had asked for a skill called "".
-    @field_validator("irrelevant_skills", "allowed_locations", "campus_allowed_branches")
+    @field_validator(
+        "core_skills", "secondary_skills", "irrelevant_skills", "allowed_locations", "campus_allowed_branches"
+    )
     @classmethod
     def _drop_blank_entries(cls, v: list[str]) -> list[str]:
         return [s.strip() for s in v if s and s.strip()]
@@ -213,10 +222,11 @@ class JobUpdate(BaseModel):
         return v
 
     # Only when the field is actually being changed: None means "leave as it was", and an
-    # edit that never touches the skills must not be rejected for them. Sent explicitly,
+    # edit that never touches required_skills must not be rejected for it. Sent explicitly,
     # though, it has to clear the same bar as creating the job — otherwise Edit job is a
-    # way back into exactly the state this prevents.
-    @field_validator("required_skills", "core_skills", "secondary_skills")
+    # way back into exactly the state this prevents. core_skills and secondary_skills are
+    # optional now (see JobCreate), so they only get the blank-tidy below.
+    @field_validator("required_skills")
     @classmethod
     def _require_at_least_one_skill(cls, v: Optional[list[str]]) -> Optional[list[str]]:
         if v is None:
@@ -226,7 +236,9 @@ class JobUpdate(BaseModel):
             raise ValueError("Enter at least one skill — spaces or commas alone are not a skill")
         return cleaned
 
-    @field_validator("irrelevant_skills", "allowed_locations", "campus_allowed_branches")
+    @field_validator(
+        "core_skills", "secondary_skills", "irrelevant_skills", "allowed_locations", "campus_allowed_branches"
+    )
     @classmethod
     def _drop_blank_entries(cls, v: Optional[list[str]]) -> Optional[list[str]]:
         if v is None:
@@ -263,3 +275,25 @@ class JobSuggestRequest(BaseModel):
 class JobSuggestResponse(BaseModel):
     jd_text: str
     required_skills: list[str]
+
+
+class JobExtractRequest(BaseModel):
+    # The full JD the recruiter pasted (or the text of an uploaded JD file). Capped so a
+    # runaway paste can't be sent to the model; a real JD is well under this.
+    jd_text: str = Field(min_length=1, max_length=20000)
+
+
+class JobExtractResponse(BaseModel):
+    # Every field optional: the model fills only what the JD actually stated, and the form
+    # pre-fills only the fields that came back non-empty. Salary is returned in LPA (what the
+    # form's inputs use), not rupees — the frontend converts on save as it always has.
+    title: Optional[str] = None
+    required_skills: list[str] = []
+    secondary_skills: list[str] = []
+    min_years_experience: Optional[float] = None
+    level: Optional[JobLevel] = None
+    work_mode: Optional[WorkMode] = None
+    allowed_locations: list[str] = []
+    max_notice_period_days: Optional[int] = None
+    salary_min_lpa: Optional[float] = None
+    salary_max_lpa: Optional[float] = None

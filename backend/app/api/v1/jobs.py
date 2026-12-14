@@ -13,14 +13,17 @@ from app.schemas.job import (
     JobArchiveRequest,
     JobCreate,
     JobDeleteRequest,
+    JobExtractRequest,
+    JobExtractResponse,
     JobOut,
     JobSuggestRequest,
     JobSuggestResponse,
     JobUpdate,
 )
+from app.models.job import JobLevel, WorkMode
 from app.models.interview import InterviewSession
 from app.services import storage
-from app.services.jd_suggestion import suggest_job_description
+from app.services.jd_suggestion import extract_job_fields, suggest_job_description
 
 router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(require_hr_auth)])
 
@@ -65,6 +68,48 @@ def suggest_job(payload: JobSuggestRequest):
             status_code=502,
             detail="Could not generate a job description suggestion right now — try again in a moment.",
         ) from exc
+
+
+def _coerce_enum(raw, enum_cls):
+    """The model is told to return one of the enum's values (or null), but a forced tool call
+    can still hand back something slightly off ('Remote', 'full-time', ''). Rather than let
+    that 500 the whole extraction, an unrecognised value becomes None — the form just leaves
+    that one dropdown on its default for the recruiter to set."""
+    if raw is None:
+        return None
+    try:
+        return enum_cls(str(raw).strip().lower())
+    except ValueError:
+        return None
+
+
+@router.post("/extract", response_model=JobExtractResponse)
+def extract_job(payload: JobExtractRequest):
+    """Reads a JD the recruiter already has and returns the structured fields to pre-fill the
+    create-job form (the reverse of /suggest). Best-effort: a failure here just means the
+    recruiter fills the form by hand, so nothing is persisted and no job is touched."""
+    try:
+        raw = extract_job_fields(payload.jd_text)
+    except Exception as exc:  # noqa: BLE001 - OpenAI errors, a missing tool call, bad JSON, etc.
+        raise HTTPException(
+            status_code=502,
+            detail="Could not read that job description right now — try again, or fill the form in by hand.",
+        ) from exc
+
+    # Enums are coerced defensively; the rest of the fields are optional on the response model,
+    # so anything the model omitted simply stays unset and that part of the form is left blank.
+    return JobExtractResponse(
+        title=(raw.get("title") or None),
+        required_skills=raw.get("required_skills") or [],
+        secondary_skills=raw.get("secondary_skills") or [],
+        min_years_experience=raw.get("min_years_experience"),
+        level=_coerce_enum(raw.get("level"), JobLevel),
+        work_mode=_coerce_enum(raw.get("work_mode"), WorkMode),
+        allowed_locations=raw.get("allowed_locations") or [],
+        max_notice_period_days=raw.get("max_notice_period_days"),
+        salary_min_lpa=raw.get("salary_min_lpa"),
+        salary_max_lpa=raw.get("salary_max_lpa"),
+    )
 
 
 @router.get("", response_model=list[JobOut])
