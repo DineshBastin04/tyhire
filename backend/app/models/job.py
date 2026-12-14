@@ -30,7 +30,12 @@ class Job(Base):
 
     # Knockout rules (any left null is skipped during filtering). Location is additionally
     # skipped outright for remote roles regardless of allowed_locations — see knockout.py.
-    min_years_experience = Column(Integer, nullable=True)
+    # Float, not Integer: half-years are ordinary in hiring ("1.5 years"), and as an int
+    # column the form's number input defaulted to step=1 and the browser refused 1.5
+    # outright. Candidate experience is already measured to one decimal
+    # (services/experience.py computed_years), so an integer threshold was also the coarser
+    # side of its own comparison.
+    min_years_experience = Column(Float, nullable=True)
     allowed_locations = Column(JSON, default=list)
     max_notice_period_days = Column(Integer, nullable=True)
     salary_band_min = Column(Integer, nullable=True)

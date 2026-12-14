@@ -1,0 +1,245 @@
+<title>Candidate Scoring Guide</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap">
+<style>
+  /* Layout: single reading column; a golden-rule banner, then one card per score, then a closing note. */
+  :root {
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --surface-2: #f0f2f6;
+    --fg: #1a1d24;
+    --muted: #5b6472;
+    --border: #e3e6eb;
+    --accent: #3b53d6;
+    --accent-soft: #eceffc;
+    --good: #15803d;
+    --good-soft: #e7f4ec;
+    --warn: #b45309;
+    --warn-soft: #fbf0df;
+    --bad: #c81e1e;
+    --bad-soft: #fbe9e9;
+    --sans: "Inter", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    --display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1216; --surface: #171b22; --surface-2: #1e232b;
+      --fg: #e7e9ee; --muted: #9aa3b0; --border: #272d36;
+      --accent: #8094ff; --accent-soft: #1a2030;
+      --good: #4ade80; --good-soft: #15241a;
+      --warn: #fbbf24; --warn-soft: #2a2110;
+      --bad: #f87171; --bad-soft: #2a1515;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0f1216; --surface: #171b22; --surface-2: #1e232b;
+    --fg: #e7e9ee; --muted: #9aa3b0; --border: #272d36;
+    --accent: #8094ff; --accent-soft: #1a2030;
+    --good: #4ade80; --good-soft: #15241a;
+    --warn: #fbbf24; --warn-soft: #2a2110;
+    --bad: #f87171; --bad-soft: #2a1515;
+    color-scheme: dark;
+  }
+
+  body { background: var(--bg); color: var(--fg); font-family: var(--sans); line-height: 1.55; }
+  .wrap {
+    max-width: 760px; margin: 0 auto;
+    padding-left: max(18px, env(safe-area-inset-left, 0px));
+    padding-right: max(18px, env(safe-area-inset-right, 0px));
+    padding-block: clamp(2rem, 5vw, 3.5rem);
+    display: flex; flex-direction: column; gap: 1.5rem;
+  }
+
+  header { display: flex; flex-direction: column; gap: 0.5rem; }
+  .eyebrow { font: 600 0.72rem/1 var(--sans); letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent); }
+  h1 { font: 700 clamp(1.8rem, 5vw, 2.5rem)/1.08 var(--display); margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+  .lede { color: var(--muted); font-size: 1.02rem; max-width: 60ch; }
+
+  .rule {
+    background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+    border-radius: 14px; padding: 1.1rem 1.25rem; display: flex; gap: 0.85rem; align-items: flex-start;
+  }
+  .rule .mark { font-size: 1.3rem; line-height: 1.3; }
+  .rule p { margin: 0; }
+  .rule strong { font-family: var(--display); }
+
+  .section-label { font: 600 0.72rem/1 var(--sans); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-top: 0.5rem; }
+
+  .cards { display: flex; flex-direction: column; gap: 1rem; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    padding: 1.25rem 1.3rem; display: flex; flex-direction: column; gap: 0.7rem;
+  }
+  .card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+  .card-name { font: 600 1.18rem/1.1 var(--display); margin: 0; }
+  .when {
+    font: 600 0.66rem/1 var(--sans); letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--muted); background: var(--surface-2); border: 1px solid var(--border);
+    padding: 0.32rem 0.55rem; border-radius: 999px; white-space: nowrap;
+  }
+  .q { font-weight: 600; font-size: 1.02rem; }
+  .card p { margin: 0; color: var(--fg); }
+  .card p.how { color: var(--muted); }
+  .sub { font: 600 0.72rem/1 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-top: 0.15rem; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .chip { font-size: 0.8rem; font-weight: 600; padding: 0.28rem 0.6rem; border-radius: 8px; border: 1px solid transparent; }
+  .chip.good { color: var(--good); background: var(--good-soft); border-color: color-mix(in srgb, var(--good) 30%, transparent); }
+  .chip.warn { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+  .chip.bad { color: var(--bad); background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 30%, transparent); }
+  .chip.plain { color: var(--muted); background: var(--surface-2); border-color: var(--border); }
+
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem; }
+  .mini { background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px; padding: 0.7rem 0.8rem; min-width: 0; }
+  .mini h4 { margin: 0 0 0.2rem; font: 600 0.9rem/1.2 var(--sans); }
+  .mini p { margin: 0; font-size: 0.86rem; color: var(--muted); }
+  @media (max-width: 440px) { .split { grid-template-columns: 1fr; } }
+
+  .flagnote { font-size: 0.9rem; color: var(--muted); border-left: 3px solid var(--accent); padding-left: 0.75rem; }
+  .flagnote b { color: var(--fg); }
+
+  .steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.7rem; counter-reset: step; }
+  .steps > li { display: flex; gap: 0.7rem; align-items: flex-start; }
+  .steps > li::before {
+    counter-increment: step; content: counter(step); flex: none;
+    width: 1.55rem; height: 1.55rem; border-radius: 50%;
+    background: var(--accent-soft); color: var(--accent);
+    font: 700 0.82rem/1.55rem var(--display); text-align: center;
+    border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  }
+  .steps > li > div { min-width: 0; }
+  .steps b { font-weight: 600; }
+  .steps p { margin: 0.15rem 0 0; font-size: 0.9rem; color: var(--muted); }
+
+  .close { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 1.25rem 1.3rem; display: flex; flex-direction: column; gap: 0.6rem; }
+  .close h3 { margin: 0; font: 600 1.05rem/1.2 var(--display); }
+  .close ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.35rem; color: var(--muted); }
+  .close ul b { color: var(--fg); }
+  footer { color: var(--muted); font-size: 0.82rem; text-align: center; padding-top: 0.5rem; }
+</style>
+
+<div class="wrap">
+  <header>
+    <span class="eyebrow">TyHire · For the HR team</span>
+    <h1>How a candidate gets scored</h1>
+    <p class="lede">The scorecard shows four read-outs. Here is what each one means and how it is worked out — in plain terms, no technical background needed.</p>
+  </header>
+
+  <div class="rule">
+    <span class="mark" aria-hidden="true">⚖️</span>
+    <p><strong>The golden rule: the AI never decides.</strong> It reads everything, scores it, and points you to what is worth a closer look. <strong>You make the hiring call.</strong> Nothing on this platform ever auto-rejects a candidate.</p>
+  </div>
+
+  <span class="section-label">The four read-outs</span>
+
+  <div class="cards">
+
+    <!-- AI Fit -->
+    <div class="card">
+      <div class="card-top">
+        <h2 class="card-name">AI Fit (Resume)</h2>
+        <span class="when">Before the interview</span>
+      </div>
+      <p class="q">"Does this CV match the job?"</p>
+      <p class="how">The AI reads the candidate's resume against the job you set up — its required skills and description — and judges how well they line up. It weighs skills, experience, education and certifications, and applies any hard rules you added (for example a minimum number of years, or an allowed location).</p>
+      <p class="sub">What you see</p>
+      <div class="chips">
+        <span class="chip plain">A fit score out of 100</span>
+        <span class="chip good">Approved</span>
+        <span class="chip warn">Review</span>
+        <span class="chip bad">Declined</span>
+      </div>
+      <p class="how" style="font-size:0.9rem">Think of it as a fast first filter, so your time goes to the CVs most worth reading.</p>
+    </div>
+
+    <!-- Interview Score -->
+    <div class="card">
+      <div class="card-top">
+        <h2 class="card-name">Interview Score</h2>
+        <span class="when">After the interview</span>
+      </div>
+      <p class="q">"How well did they actually answer?"</p>
+      <p class="how">After the call, the AI works through the transcript in clear steps. One thing worth knowing up front: the AI's job is only to <b>judge each answer</b> — the final number is then worked out by fixed arithmetic. So the same interview always produces the same score, with no mood, luck or guesswork in the final figure.</p>
+
+      <p class="sub">How it's worked out, step by step</p>
+      <ol class="steps">
+        <li><div><b>Pick out the real questions.</b><p>It finds each genuine technical question-and-answer and sets aside greetings, logistics and small talk.</p></div></li>
+        <li><div>
+          <b>Score every answer twice</b> — kept deliberately separate:
+          <div class="split" style="margin-top:0.55rem">
+            <div class="mini"><h4>Knowledge</h4><p>Is what they said correct and substantial? (ignoring how smoothly it was said)</p></div>
+            <div class="mini"><h4>Articulation</h4><p>Did they explain it clearly? (ignoring whether it was right)</p></div>
+          </div>
+        </div></li>
+        <li><div><b>Combine into one score.</b><p>Knowledge carries most of the weight; weak wording can only pull the score down a little — so someone who knows their stuff but explains it clumsily isn't sunk by it.</p></div></li>
+        <li><div><b>Flag the mismatches and rate its own confidence.</b><p>It checks the two scores against each other and judges how far to trust the result (both below).</p></div></li>
+      </ol>
+
+      <p class="sub">The mismatches it watches for</p>
+      <p class="flagnote"><b>"Knows it, explains it badly"</b> — strong knowledge, weak wording. Don't reject unfairly.<br><b>"Sounds great, says nothing"</b> — smooth but hollow. Don't be won over by confidence.<br><b>"Fell apart when pushed"</b> — fine on the first answer, but knowledge collapsed when the interviewer probed deeper. A classic sign of memorised or borrowed answers.</p>
+
+      <p class="sub">How sure is it?</p>
+      <p class="how">Every score carries a <b>confidence rating — High, Medium or Low</b> — set by how many questions were answered, how consistent they were, and how clean the recording was. Any flag, or low confidence, turns the recommendation into <b>"Needs human review."</b> And if there was too little real content to judge fairly, it says <b>"Not scored"</b> rather than invent a number.</p>
+
+      <p class="sub">What you see</p>
+      <div class="chips" style="margin-bottom:0.4rem">
+        <span class="chip plain">A score out of 100</span>
+        <span class="chip plain">Knowledge &amp; Articulation, shown separately</span>
+        <span class="chip plain">Confidence: High / Medium / Low</span>
+      </div>
+      <div class="chips">
+        <span class="chip good">Advance</span>
+        <span class="chip warn">Borderline</span>
+        <span class="chip bad">Below bar</span>
+        <span class="chip plain">Needs human review</span>
+      </div>
+    </div>
+
+    <!-- Cheating Risk -->
+    <div class="card">
+      <div class="card-top">
+        <h2 class="card-name">Cheating Risk</h2>
+        <span class="when">During the call</span>
+      </div>
+      <p class="q">"Did the session look honest?"</p>
+      <p class="how">While the interview runs, the system watches for red flags the webcam and browser can see: switching tabs, a second face or voice appearing, eyes reading something off-screen, screen-sharing stopped partway, and similar. It starts at 0 and climbs as red flags add up. A single glance away is ignored — several things happening together is what matters.</p>
+      <p class="sub">What you see — 0 is clean, 100 is many or serious flags</p>
+      <div class="chips">
+        <span class="chip good">Low risk</span>
+        <span class="chip warn">Some risk</span>
+        <span class="chip bad">High risk</span>
+      </div>
+      <p class="how" style="font-size:0.9rem">A high score means "a human should review the recording," never an automatic fail.</p>
+    </div>
+
+    <!-- Interviewer Read -->
+    <div class="card">
+      <div class="card-top">
+        <h2 class="card-name">Interviewer Read</h2>
+        <span class="when">Live · the human</span>
+      </div>
+      <p class="q">"What did the interviewer think, in the moment?"</p>
+      <p class="how">This one is <b>not AI at all.</b> It is the interviewer's own call, made with a button during the interview, sitting right next to the AI's read so you can compare the two.</p>
+      <p class="sub">What you see</p>
+      <div class="chips">
+        <span class="chip good">Proceed</span>
+        <span class="chip warn">Concern</span>
+        <span class="chip bad">Reject</span>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="close">
+    <h3>What the scores are — and are not</h3>
+    <ul>
+      <li><b>They are advisory.</b> A well-informed assistant that read everything and flagged what deserves your attention.</li>
+      <li><b>They are not a pass or fail.</b> No single number decides anything, and nothing is rejected automatically.</li>
+      <li><b>They save you time.</b> They point you to the right candidates, and to the moments in a long interview worth replaying.</li>
+      <li><b>The decision stays yours.</b> Always.</li>
+    </ul>
+  </div>
+
+  <footer>TyHire — candidate scoring, in plain English. Share freely with the hiring team.</footer>
+</div>

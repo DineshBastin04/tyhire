@@ -396,6 +396,859 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-14 — Live "answer performance" progress bar on the interviewer panel (v1: accuracy only)
+- **What:** Added an always-visible bar pinned at the top of the interviewer panel showing a
+  running 0–100 "Live answer performance" score that rises/settles as the candidate answers.
+  It averages the per-answer `accuracy_score` the panel already receives from
+  `POST /interviews/{id}/evaluate-live-answer`, keyed per question (latest answer to a question
+  wins, so a re-answer replaces rather than double-counts). New reusable `ScoreBar` component.
+- **Why:** HR had only a one-off `Accuracy: n/100` per answer and the overall aggregate only
+  appeared post-call. This gives an at-a-glance live read of how the candidate is tracking.
+- **Scope (v1, agreed with user):** accuracy only, frontend-only, no new ML. A deliberate first
+  step — later rounds add more parameters (behavioural signals, weighting) that move the bar.
+  Wording is "answer performance", NOT "confidence" (that word already means two other things:
+  `voice_tone.confidence_level` and the assessment-confidence `interview_confidence`). Framed as
+  an advisory review aid, not a hire/reject decision.
+- **How:** The bar's math mirrors the server's post-call Q&A mean (`consolidated_report.py`), so
+  the live number and the final scorecard agree. Scores are built fresh each render by merging
+  persisted rated scores (`ratedQuestions` / `qa-evaluations`, which survive a refresh) with the
+  live auto scores captured in `runAnswerEvaluation` (freshest, win on overlap). Free-form
+  answers (null score) are skipped.
+- **Known v1 limitation:** un-rated auto scores are client-side only, so a mid-interview refresh
+  rehydrates only the rated ones. Server-side persistence of live auto scores is deferred.
+- **Files:** `frontend/src/components/ScoreBar.tsx` (new, reusable color-banded bar);
+  `frontend/src/app/interview/interviewer/[token]/page.tsx` (`autoScores` state, capture in
+  `runAnswerEvaluation`, derived `livePerformance`/`scoredCount`, top strip render). Bar pattern
+  lifted from `frontend/src/app/jobs/[jobId]/compare/page.tsx` (`ScoreBlock`/`scoreTone`).
+- **Verified:** Host type-check clean (`tsc --noEmit`, exit 0, no `src/` errors). Live UI NOT yet
+  exercised — Docker Desktop was down at implementation time (dev server not running) and the
+  panel needs a real interviewer token. To confirm end-to-end: start the stack, open a live
+  interview, activate a question, have the candidate answer well then poorly, watch the bar move,
+  and check the live number matches the final scorecard's Interview Q&A score.
+
+### 2026-12-02 — Paste-a-JD → auto-fill the job form (reverse of "Suggest with AI")
+- **What:** Added a "Have a JD already? Auto-fill the form" box at the top of the create/edit
+  job form. HR pastes an existing job description and the AI extracts the structured fields —
+  title, required/good-to-have skills, min years, level, work mode, locations, notice period,
+  salary (LPA) — and pre-fills the form (and the JD box itself, if empty). New backend
+  endpoint `POST /jobs/extract`.
+- **Why:** The form could only go one way (fill fields → generate a JD). Most recruiters
+  already *have* a JD; typing all the structured fields out of it by hand is the slow part.
+  This is the single biggest time-saver on the page and reuses the existing OpenAI tooling.
+- **How:** `extract_job_fields(jd_text)` in `jd_suggestion.py` forces a tool call
+  (`EXTRACT_TOOL`) on the deterministic default (temperature 0) with a prompt that forbids
+  inventing values — anything the JD doesn't state comes back null/empty. The endpoint coerces
+  enum fields defensively (`_coerce_enum`: an unrecognised `level`/`work_mode` → None rather
+  than a 500) and returns `JobExtractResponse` (all fields optional; salary in LPA, matching
+  the form's inputs). The frontend only fills from non-empty values, so clicking it adds detail
+  and never blanks out something already typed.
+- **Files:** `backend/app/services/jd_suggestion.py` (`EXTRACT_TOOL`, `EXTRACT_PROMPT`,
+  `extract_job_fields`); `backend/app/schemas/job.py` (`JobExtractRequest`,
+  `JobExtractResponse`); `backend/app/api/v1/jobs.py` (`POST /jobs/extract`, `_coerce_enum`);
+  `frontend/src/components/JobForm.tsx` (paste box + `handleExtract`, `ExtractResponse` type).
+- **Verified:** In-container import of the endpoint/service/schemas; `_coerce_enum('Remote')` →
+  `WorkMode.remote`, junk → None; `JobExtractResponse` builds with partial data. Frontend
+  type-checks clean (only pre-existing `.next/dev/types` generated-file noise); `GET /jobs/new`
+  → 200. Live UI not exercised (behind HR login; credential read blocked).
+
+### 2026-12-02 — Live "who gets auto-declined" eligibility preview on the job form
+- **What:** Added an amber summary card under the eligibility fields that lists, in plain
+  English, the hard knockout filters the current form will apply (e.g. "Has less than 2 years
+  of experience", "Is based outside Bangalore, Chennai", "Expects more than 10 LPA", plus
+  campus cutoffs when enabled). Updates live as HR types. Frontend-only, no schema/API change.
+- **Why:** HR kept being surprised by candidates getting auto-declined (this is the same class
+  of confusion behind the salary-max=0 knockout and the Cheating-Risk=100 issues). The hard
+  filters were spread across several fields with no single view of their combined effect; this
+  shows the gate *before* posting.
+- **Accuracy:** Mirrors `services/knockout.py` exactly — only the salary **max** is a gate (not
+  the min), location is ignored for remote roles, a minimum of 0 years / 0 LPA is treated as
+  "no filter", and the footnote states that the notice/salary gates only fire once the
+  candidate's own figure is known.
+- **Files:** `frontend/src/components/JobForm.tsx` (`knockoutGates` built from form state +
+  the preview card).
+- **Verified:** Type-checks clean; `GET /jobs/new` → 200.
+
+### 2026-12-02 — Slim the job form's skills section from 4 fields to 2 (drop Core + Irrelevant)
+- **What:** The "Skill Relevancy & Categorization" block asked HR for four skill lists —
+  Required, Core/Mandatory, Secondary/Good-to-have, and Irrelevant/Out-of-Scope. Cut it to
+  two: **Required / must-have skills** (required) and **Good-to-have skills** (now optional).
+  Removed the Core input (it duplicated Required) and the Irrelevant input. `secondary_skills`
+  and `core_skills` are no longer rejected when empty in `JobCreate`/`JobUpdate` — they moved
+  from the "at least one skill" validator to the blank-tidy validator. The frontend no longer
+  sends `core_skills` / `irrelevant_skills`; on create they default to `[]`, on edit they're
+  left unchanged (absent field = no change in `JobUpdate`).
+- **Why:** HR asked "do we need these many fields?". Investigation showed the job's own
+  `irrelevant_skills` list is **never read by any scoring/analysis code** — the "penalized if
+  stuffed" promise is actually delivered by the scoring model independently detecting junk on
+  the résumé (`skills_breakdown.irrelevant_skills`, an LLM *output*), not by matching this
+  input list. Core/Mandatory heavily overlapped Required (both read as mandatory) and only fed
+  the scoring LLM as a redundant priority tier. Required is the load-bearing list — it drives
+  scoring, interview-question generation, the L1 phone screen, candidate comparison and JD
+  generation — so it stays.
+- **Scope / back-compat:** DB columns (`core_skills`, `irrelevant_skills`) and the scoring /
+  comparison code that reads them with a `[]` default were left untouched, so existing jobs
+  keep their stored values and nothing re-scores differently; new jobs simply omit them.
+- **Files:** `frontend/src/components/JobForm.tsx` (removed Core + Irrelevant inputs and their
+  state/validation; relabelled Required → "Required / must-have skills", Secondary →
+  "Good-to-have skills" (optional); trimmed `JobPayload` and `FIELD_ORDER`);
+  `backend/app/schemas/job.py` (`JobCreate` + `JobUpdate`: `core_skills`/`secondary_skills`
+  moved from `_require_at_least_one_skill` to `_drop_blank_entries`).
+- **Verified:** In-container `JobCreate(title, jd_text, required_skills=['Python'], …)` now
+  validates with `core_skills=[]`, `secondary_skills=[]` (previously raised). Frontend
+  recompiled; `GET /jobs/new` → 200. No stale references to the removed fields/state.
+
+### 2026-12-02 — Interviewer alert toasts: accurate per-signal header (not always "External tool detected")
+- **What:** The live interviewer panel already raised a red toast over the call for critical signals
+  (incl. `second_voice` / `second_face`, polled from `live-signals` every 3s), but every toast used
+  the hardcoded header "External tool detected" — misleading for a second person or a candidate
+  glancing away. Added `toastHeader(signalType)` so the banner reads accurately: second voice/face/
+  voice-mismatch → "Possible second person"; tab switch / window blur → "Candidate navigated away";
+  sustained downward gaze / teleprompter → "Candidate looking off-screen"; external display →
+  "External display connected"; everything else keeps "External tool detected". The detail line
+  underneath (e.g. the signal's reason) was already shown.
+- **Why:** HR needs to read the alert at a glance and know WHAT it is; a second-voice alert labelled
+  "External tool detected" obscured the one signal that matters most.
+- **Files:** `frontend/src/app/interview/interviewer/[token]/page.tsx` (`toastHeader` helper; toast
+  objects now carry `signal_type`; banner header uses it).
+
+### 2026-12-02 — Generate the JD from ALL the role details, not just the title; move JD field to the bottom
+- **What:** "Suggest with AI" previously sent only the job title to `/jobs/suggest`, so the drafted
+  JD ignored the skills, experience, work mode, locations and notice period HR had entered. Now the
+  request carries the full context and the model is told to write a JD consistent with every detail.
+  Added an optional free-text "Key responsibilities & requirements" notes box. Reordered the form so
+  the JD block sits at the BOTTOM (after title → skills → level/work-mode → min-years/locations/
+  notice/salary), so HR fills the details first, then generates. Generation is gated: the button
+  refuses until title, required skills, min years experience and max notice period are filled, and
+  focuses the first missing field. Button relabelled "Generate JD from details" / "Regenerate from
+  details".
+- **Why:** A JD built from the title alone was generic and ignored the recruiter's actual
+  requirements — the details were already captured on the form but never reached the model.
+- **Files:** `backend/app/services/jd_suggestion.py` (`_format_details` + context-driven prompts),
+  `backend/app/schemas/job.py` (`JobSuggestRequest` gains requirements_notes/required_skills/level/
+  work_mode/min_years_experience/allowed_locations/max_notice_period_days),
+  `backend/app/api/v1/jobs.py` (pass the new fields through),
+  `frontend/src/components/JobForm.tsx` (notes box, reorder, gated `handleSuggest`).
+- **Verification:** Backend schema + `_format_details` dry-run assembles a correct labelled block
+  from all fields; `/jobs/new` recompiled to 200 with no error overlay. Backend auto-reloaded.
+
+### 2026-12-01 — Fix Cheating Risk saturating at 100 (integrity score flooring at 0) for normal interviews
+- **What:** Two calibration fixes in signal fusion so the integrity score (shown to HR as
+  Cheating Risk = 100 − integrity) stops reading near-max risk on honest interviews:
+  1. A cluster made up ONLY of benign-when-alone signals (`excessive_motion`, `gaze_off_screen`,
+     `sustained_downward_gaze`, `window_blur`, `devtools_open`, `screen_share_never`) no longer
+     becomes a flag, regardless of how many co-occur. The old rule only skipped when exactly ONE
+     benign type was present, so any two benign types in the same 5s window compounded into a flag.
+  2. `base_severity` now counts each signal TYPE once per cluster (its highest clamped weight)
+     instead of summing every raw event, so hundreds of `excessive_motion` events in one window
+     can't stack unbounded weight.
+- **Why:** On real data 7/10 scored sessions read Cheating Risk 100/100. Cause was noise, not
+  cheating: the candidate-side detectors fired ~773 `excessive_motion` + gaze events across
+  interviews; overlapping within the 5s window they compounded, and when a strong signal did anchor
+  a window the benign volume pushed a single flag to severity 116–138 (ceiling is 100), so every
+  flagged interview floored at 0. A flag now requires a genuinely strong signal (second voice/face,
+  tab switch, copy/paste, AI extension, location/display mismatch) and benign signals only amplify a
+  real one. The frontend still over-emits `excessive_motion` — debounce is a separate follow-up (not
+  required for correct scoring once this fix is in).
+- **Files:** `backend/app/services/integrity.py` (`fuse_signals` benign-only skip + per-type
+  `base_severity`).
+- **Verification:** Dry-ran new `fuse_signals`/`compute_integrity_score` over all stored
+  `signal_events` (read-only, nothing written). Risk distribution went from a flat 76–100 (mostly
+  100) to a sensible 0–70 spread: sessions with real second-voice/AI-extension signals rank highest,
+  noisy-but-honest ones drop to the low teens, clean ones stay ~0. Backend reloaded `integrity.py`
+  cleanly (uvicorn `--reload`), so new interviews score with the fix. Existing saved scores unchanged
+  (re-score not yet run).
+
+### 2026-12-01 — Interviewer can "ask my own question" with live scoring (AI-derived expected concepts)
+- **What:** Live answer evaluation + per-question rating were tied to the `activeQuestion`, which
+  could only be set by clicking an AI-suggested question — so an interviewer's OWN (improvised)
+  question got no live accuracy score (it fell to the evaluator's free-form mode). Added an "Ask your
+  own question" input to the interviewer's question-bank tab: typing a question and hitting
+  "+ Ask & activate" makes it the active question (added to the top of the bank), so live evaluation
+  and rating work for it. In the background it calls a new endpoint to derive the question's expected
+  concepts, so the live score is as sharp as a suggested question's. (The FINAL post-interview score
+  already covered own questions — `interview_scorer` reads the whole transcript — so this only closes
+  the LIVE gap.)
+- **Files:** `backend/app/services/answer_evaluator.py` (`derive_expected_concepts` + tool),
+  `backend/app/schemas/interview.py` (`QuestionConceptsRequest`, validated),
+  `backend/app/api/v1/interviews.py` (`POST /{id}/question-concepts`, `require_interviewer_token`),
+  `frontend/src/app/interview/interviewer/[token]/page.tsx` (input + `askOwnQuestion` handler).
+- **Verification:** backend imports clean; live endpoint test returned sensible concepts for a real
+  question (`["Process isolation", "Thread sharing", ...]`); unauthenticated call → 422. Full UI
+  click-through is manual QA (needs a live call).
+
+### 2026-12-01 — Proctoring: detect "voice without lip movement" (double-voice / lip-sync, implements second_voice)
+- **What:** The `second_voice` signal type existed but nothing ever emitted it. Implemented it with a
+  cross-modal check on the candidate side: compare mic voice-activity against the face model's
+  mouth-openness. When the mic carries sustained voice (>= `VOICE_RATIO_MIN` of a 2s window above an
+  RMS floor) while the candidate's mouth stays shut (`jawOpen` <= `MOUTH_MOVING_MAX` the whole
+  window), and that holds across two detection frames (~2.8s), it emits `second_voice` with weight 8
+  and meta `{reason, voice_active_ratio, max_mouth_open, gaze_off_screen}`. Catches a second person
+  answering off-screen or audio piped in while the candidate's lips don't match.
+- **Gaze corroboration (false-positive guard):** it only flags when the candidate is ALSO looking
+  away/off-screen during the window. Someone being fed answers looks away/down to listen or read;
+  innocent background noise (a TV, the next room) happens while the candidate stays engaged with the
+  screen, so that case is deliberately NOT flagged. Uses `gazeOffScreen` from the same detection frame.
+- **Toasts:** the candidate gets a transient amber toast ("another voice detected while you were
+  looking away - make sure you're alone") - a deterrent and a fair chance for an innocent candidate to
+  fix a noisy room. The interviewer gets the existing critical-signal toast automatically (`second_voice`
+  is already in `CRITICAL_SIGNAL_TYPES` → "Second voice detected"); it just never fired before.
+- **How:** Reuses infra already on the page - the MediaPipe FaceLandmarker (already running for gaze;
+  now also reads the `jawOpen` blendshape) and the proctoring mic stream (a new Web Audio AnalyserNode
+  measures RMS loudness). No new model, no server cost, runs in-browser. A muted mic yields silence so
+  a muted candidate never trips it; no face in frame resets it rather than flagging blindly. `pushSignal`
+  gained an optional `weight` (most frontend signals leave it default 1; this strong one sends 8).
+- **Why:** HR asked to catch candidates being fed answers / lip-syncing. True speaker diarization and
+  deepfake-grade lip-sync are heavier/research-grade; this cross-modal heuristic is the practical 80/20.
+- **Files:** `frontend/src/lib/faceDetection.ts` (expose `mouthOpen` from `jawOpen`),
+  `frontend/src/app/interview/[token]/page.tsx` (voice meter + combine logic + weighted `second_voice`).
+  Thresholds are named constants at the top of the candidate page - CALIBRATE on real interviews
+  (soft/low-movement talkers are the main false-positive risk).
+- **Verification:** frontend recompiles clean (TS type-checks). Live behavior (flag fires on the real
+  scenario, no false flags on a normal talker) is manual QA - needs a camera+mic call to exercise.
+
+### 2026-12-01 — Docs: plain-English "Candidate Scoring Guide" for HR (web + PDF)
+- **What:** Added an HR-facing explainer of how the four scorecard read-outs are produced — AI Fit
+  (Resume), Interview Score (with the two-pass Knowledge/Articulation walkthrough, the fixed-math
+  fairness point, the mismatch flags, and confidence), Cheating Risk, and the human Interviewer Read —
+  in plain terms, emphasising that scores are advisory and a human always decides.
+- **Files:** `docs/candidate-scoring-guide.html` (the source / shareable web version),
+  `docs/candidate-scoring-guide.pdf` (downloadable 2-page handout), `docs/candidate-scoring-guide.pdf.gen.py`
+  (fpdf2 generator — regenerate the PDF with `backend/env` python after editing the content).
+- **Why:** HR needed something they can read and share to understand what the scores mean.
+- **Verification:** PDF generated via fpdf2 (2 pages, valid, text extracts cleanly). No app code changed.
+
+### 2026-11-28 — Fix: muting the interviewer mic didn't stop live transcription
+- **What:** Muting the interviewer's mic stopped the WebRTC call and the audio-only recorder, but the
+  **live transcription kept capturing and transcribing** — because `useRealtimeTranscribe` (and the
+  `useLiveSpeech` chunk fallback) each open their OWN `getUserMedia` stream, independent of the call
+  and recorder, and `toggleMic` never reached them. Added a `muted` prop to both hooks: it's held in
+  a ref (so toggling mute never tears down / reconnects the transcription socket), disables that
+  hook's own mic track, and — for the realtime path — skips sending PCM frames entirely while muted.
+  The interviewer page now forwards `micMuted` into both hooks.
+- **Why:** A muted interviewer was still being transcribed, so the live transcript (and the scoring
+  that reads from it) attributed speech the candidate never heard.
+- **Files:** `frontend/src/lib/useRealtimeTranscribe.ts`, `frontend/src/lib/useLiveSpeech.ts`
+  (new `muted` prop + ref + track toggle / send-skip), `frontend/src/app/interview/interviewer/[token]/page.tsx`
+  (pass `muted: micMuted`; updated the toggleMic comment to list all capture paths).
+- **Note:** the candidate page uses the same two hooks; they now accept `muted` too, so the candidate
+  side can be wired the same way if candidate-mute should also pause transcription (not done here —
+  the reported bug was the interviewer).
+- **Verification:** frontend recompiles clean, interviewer page mounts with no app errors. Live
+  mute→transcription-stops behavior to confirm in a real call (needs mic).
+
+### 2026-11-28 — Rename "Proctoring"/"Integrity" to "Cheating Risk" everywhere (plain English, inverted)
+- **What:** The consolidated scorecard's "Proctoring" tile showed the raw `integrity_score`
+  (100 = clean, 0 = flagged) under a jargon label HR didn't understand. Relabeled it **"Cheating
+  Risk"** and flipped the number to `100 − integrity_score`, so it reads the intuitive way: **0 = clean
+  session, 100 = many/serious red flags**. Color bands inverted accordingly (≤15 green "Low risk",
+  ≤40 amber "Some risk", else red "High risk"), plus a one-line explainer ("Higher = more red flags.
+  Advisory.") and a hover tooltip describing what the signals are.
+- **Why:** HR asked for a layman term instead of "Proctoring". "Cheating Risk" is self-explanatory,
+  and high = bad matches intuition (the old integrity score read backwards — a low number was the
+  alarming one). Still advisory — the tile and tooltip say a human decides.
+- **Files (aligned across ALL surfaces, not just the tile):** scorecard tile
+  `frontend/src/app/interview/interviewer/[token]/page.tsx`; shared bands
+  `frontend/src/lib/integrityLabel.ts` (`getIntegrityScoreBand`/`INTEGRITY_SCORE_BANDS` → new
+  `getCheatingRiskBand`/`CHEATING_RISK_BANDS` + `cheatingRiskFromIntegrity`, inverse bands); HR pages
+  `review/page.tsx`, `review/[sessionId]/page.tsx`, `candidates/[candidateId]/page.tsx`,
+  `jobs/[jobId]/compare/page.tsx`; and the backend PDF/email/Decision-Summary in
+  `backend/app/services/consolidated_report.py` ("Proctoring Integrity"/"Integrity score" →
+  "Cheating Risk", number flipped). The stored `integrity_score` field is unchanged — only the
+  human-facing display is inverted and relabeled. (The live raw-signal feed tab is still named
+  "Live Proctoring Signal Feed" — it's an event stream, not a score; left as-is.)
+- **Verification:** frontend recompiles clean; HR review queue renders "High risk — review required"
+  for a flagged session (integrity 0 → risk 100) and "Low risk — no concerns" for a clean one
+  (integrity high → risk low). Backend report imports clean. Logic: risk = 100 − integrity_score.
+
+### 2026-11-28 — Job form: explain the "Require desktop probe" setting so HR doesn't strand candidates
+- **What:** The job form's "Desktop integrity monitor → Require the desktop probe" checkbox had no
+  explanation. A job created with it ON silently blocks every candidate on that role at the
+  "Waiting for the desktop monitor…" screen (`POST /start` returns 409 until the probe — a Node.js
+  CLI script — checks in), while the interviewer panel and standalone (job-less) interviews are
+  unaffected. Added a plain-English help paragraph under the checkbox explaining what it does, that
+  most candidates can't run it (needs dev tools / admin rights), that it blocks them on the start
+  screen, and that camera-based proctoring works either way — so it's for controlled in-house setups
+  only. (Also turned the flag OFF on the existing "Ai developer" job via the HR UI; the model/schema/
+  form already default it to `False`, so new jobs are unaffected.)
+- **Why:** HR had no way to know this per-job opt-in would strand candidates; the setting read as a
+  harmless toggle. No code bug — it was working as designed, just undocumented in the UI.
+- **Files:** `frontend/src/components/JobForm.tsx` (help text under the probe checkbox).
+- **Verification:** On this host `.tsx` needs a `docker compose restart frontend`; after restart the
+  help text renders under the checkbox. Confirmed the "Ai developer" job now has
+  `require_desktop_probe = false` in the DB, so its candidates can start normally.
+
+### 2026-11-28 — API security: role-specific response schemas + authorize interviewer endpoints; request validation
+- **What (Phase 1 — security):** (1) Split the over-exposing `SessionOut` — it carried BOTH role
+  tokens, `video_room_token`, all transcripts, recording paths, `candidate_ip` and every analysis
+  field, yet was returned by the candidate `/complete` and interviewer `/interviewer-decision` /
+  `/interviewer-complete` endpoints. Renamed it `HRSessionOut` (kept a `SessionOut` alias) for the
+  cookie-authed HR endpoints only; the three token-authed mutating endpoints now return a new minimal
+  `SessionCompletionOut` (`id`, `status`, `transcript_status`). (2) Added authorization to 9 endpoints
+  that previously loaded the session by its (non-secret) UUID with no check — anyone could trigger
+  OpenAI calls, overwrite interviewer ratings, or read evaluations/reports. `suggested-questions`,
+  `evaluate-live-answer`, `rate-question-answer`, `live-transcript` → `require_interviewer_token`;
+  `qa-evaluations`, `consolidated-report`, `consolidated-report/pdf`, `send-report`,
+  `live-transcripts` → a new `require_interviewer_or_hr` dependency (accepts the interviewer token OR
+  the HR login cookie; blocks candidates). Authorization runs BEFORE any OpenAI call.
+- **What (Phase 2 — validation):** `RateQuestionAnswerRequest.rating` → `Literal` of the three allowed
+  values; `accuracy_score` bounded 0–100; length caps on ids/text/notes; `EvaluateLiveAnswerRequest`
+  caps transcript at 20k chars (free-form mode preserved); `SignalEventIn.session_offset_ms` `ge=0`
+  and `meta` size-bounded; all mutable `= []` / `= {}` defaults → `default_factory`.
+- **Why:** closes unauthenticated OpenAI-cost/prompt sinks, an unauthenticated interviewer-rating
+  write, and token/PII/evaluation disclosure to the wrong role; validation rejects malformed or
+  oversized payloads. Scope was deliberately Phases 1–2; question persistence (3) and scorer
+  unification (4) are deferred follow-ups.
+- **Files:** `backend/app/schemas/interview.py`, `backend/app/api/v1/interviews.py` (new
+  `require_interviewer_or_hr`, `Cookie`/`verify_session_cookie` imports), frontend
+  `interview/interviewer/[token]/page.tsx` (send `X-Interviewer-Token` on the 9 calls; PDF download
+  converted from `<a href>` to a token-aware blob fetch), `backend/tests/` (new
+  `test_interview_security.py`, `test_interview_validation.py`, `make_interview_session` factory).
+- **Verification:** `pytest tests/ -q` → **42 passed** (27 new: auth 401/403 without token and 200
+  with; candidate token cannot reach interviewer/HR endpoints; OpenAI never called on an unauthorized
+  request; `/interviewer-decision` response carries no tokens/transcript/IP; validation 422s). Module
+  imports clean; frontend compiles clean and the interviewer page renders with no console errors.
+  Done on branch `feat/api-security-validation` (PR into beta). Live end-to-end interview UI check
+  left to manual QA.
+
+### 2026-11-28 — Scoring: flush the Interview Score before the slow affect analysis (faster "Scoring…" resolve)
+- **What:** In `_process_recordings_and_save`, the Interview Score (`interview_ai_evaluation` +
+  `transcript_status`) is set right after scoring, but the task's only `db.commit()` was at the very
+  end — *after* voice-tone and facial-affect analysis. Since the scorecard polls while
+  `transcript_status == "pending"`, the "⏳ Scoring in progress" indicator lingered through the whole
+  (unrelated) affect pass even though scoring had finished minutes earlier. Added an early
+  best-effort `db.commit()` immediately after the score/terminal-status is set, before the affect
+  analysis; the final commit still persists the affect signals.
+- **Why:** Observed on a real interview ("Suriyan test 1", scored 71/100): scoring completed, but the
+  number didn't surface until the facial/voice analysis also finished. Also hardens the pipeline — the
+  score is now durably saved before the slow steps, so a later crash can't revert it (the end-of-task
+  failure handler only touches a still-"pending" status).
+- **Files:** `backend/app/api/v1/interviews.py` (`_process_recordings_and_save`).
+- **Verification:** module parses + imports; change is a best-effort early flush wrapped in
+  try/except with rollback. End-to-end latency improvement to confirm on the next real interview.
+
+### 2026-11-27 — Scoring: filter non-technical chatter + treat 2-3 questions as a complete interview
+- **What:** Two refinements on top of the graduated-gate change below. (1) The knowledge pass now
+  only extracts genuine **technical/role-relevant** Q&A and is explicitly told to EXCLUDE greetings,
+  small talk, personal/rapport questions, scheduling/logistics chatter, connection/setup checks
+  ("can you hear me", "is this working"), and transcription noise — so that junk no longer gets
+  counted as (weak) answers that pollute the score or inflate the question count. (2) An interviewer
+  need not ask every AI-suggested question, so lowered the full-confidence thresholds:
+  `interview_score_min_questions` 3 → **2**, `interview_score_min_candidate_words` 150 → **100**, and
+  the confidence tier `scored_n >= 3` → `>= 2`. A clean 2-3 technical-question interview is now a
+  normal, full-confidence score — not flagged `thin_interview`.
+- **Why:** Real interviews stop at 2-3 questions and are full of rapport/setup chatter (the "sri ram"
+  transcript had "let's meet in the office", "J.S. Harrod" setup lines ×7, "Oh this is broken").
+  Counting that as technical Q&A, or demanding 3+ questions, produced wrong/blank scores.
+- **Files:** `backend/app/core/config.py` (thresholds reworded + lowered),
+  `backend/app/services/interview_scorer.py` (KNOWLEDGE_TOOL description, `enough_signal`/`questions`
+  field hints, KNOWLEDGE_SYSTEM — all now exclude non-technical exchanges; confidence tier `>= 2`).
+- **Verification:** Read-only re-score of the "sri ram" transcript (no DB write): noise filtered,
+  2 technical answers kept → **overall 36.0, K 35 / A 45, confidence MEDIUM, flags [], lean "Below
+  bar"** (vs. the earlier `thin_interview`/low-confidence, and the original `insufficient_data` blank).
+
+### 2026-11-27 — Scoring: graduate the gate so real-but-short interviews get a score (not a blank)
+- **What:** `score_interview` hard-refused (`insufficient_data` → "No answers evaluated") whenever an
+  interview had fewer than `interview_score_min_questions` (3) answered questions OR fewer than
+  `interview_score_min_candidate_words` (150) candidate words — bailing out *before* producing any
+  number. Diagnosed on a real "sri ram" session: transcript was NOT empty (3528 chars, AI even
+  summarized it), the candidate just answered only **2** questions before the call died, so the
+  `<3 questions` gate blanked it. Split the gate into two levels: a **hard floor**
+  (`interview_score_floor_questions`=1, `interview_score_floor_candidate_words`=30 — below this it's
+  genuinely unscoreable → "Not scored") and the existing min_* values which are now **full-confidence
+  thresholds**. Between floor and thresholds the AI still scores the interview, but it's tagged with a
+  new `thin_interview` flag → low confidence → routed to human review (any flag already forces the
+  needs-review lean). The AI always did the scoring; this only removes the code's over-strict refusal.
+- **Why:** "Empty transcript → nobody can score; any real answer → let the AI score it." A candidate
+  whose laptop dies after 2 solid answers should give HR a low-confidence number to act on, not a
+  blank. Switching to AI-only scoring would NOT have fixed this — the blank was the gate, not the math
+  (the AI itself produces every knowledge/articulation number).
+- **Files:** `backend/app/core/config.py` (`interview_score_floor_questions`,
+  `interview_score_floor_candidate_words`; reworded min_* as full-confidence thresholds),
+  `backend/app/services/interview_scorer.py` (graduated gate, `thin_interview` flag).
+- **Verification:** Read-only re-score of the stored "sri ram" transcript in the backend container:
+  before = `insufficient_data`/`overall=null`; after = **overall 36.5, K 35 / A 50, confidence low,
+  flags `[thin_interview]`, lean "Needs human review"** — 2 scorable answers, 278 candidate words.
+  No DB write. (Noted separately: that transcript's word count is inflated by live-snapshot ↔ recording
+  duplication — a dedup pass is a follow-up, didn't block scoring.)
+
+### 2026-11-27 — Live transcription: pin language (was mis-transcribing English into other scripts)
+- **What:** The realtime live-transcription path (`realtime_transcribe.py`, `gpt-live-transcribe`)
+  sent `session.update` with the model but **no language**, so it auto-detected and mis-transcribed
+  accented English into another script (e.g. Telugu `సూపర్వైజ్డ్` seen in a real snapshot). The
+  chunk path already pins `language="en"`; the realtime path didn't. Added `language` to the
+  realtime transcription config, sourced from a new `openai_realtime_language` setting (default
+  "en", clear to auto-detect).
+- **Why:** Garbled/wrong-script live transcript corrupts the interviewer's captions AND the
+  follow-up questions and answer-evaluation that feed off it.
+- **Files:** `backend/app/core/config.py` (`openai_realtime_language`),
+  `backend/app/services/realtime_transcribe.py` (include language in `session.update`).
+- **Verification:** `py_compile` OK; probed the live OpenAI realtime API with the new config —
+  returned `session.created` -> `session.updated` (field accepted, no error). Backend restarted,
+  `/health` 200. Real accented-speech transcription left to manual QA.
+
+### 2026-11-27 — Recording audio too quiet for transcription: gain at capture + normalize on extract
+- **What:** Saved interview recordings transcribed to mostly silence (which Whisper hallucinated
+  over) because the recorded audio was near-silent. Two causes, both fixed:
+  1. **Capture** — the main candidate recording (`interview/[token]/page.tsx`) and the interviewer
+     recording (`interview/interviewer/[token]/page.tsx`) used raw `audio: true` with no audio
+     processing, unlike the live-transcript path. Added `echoCancellation`/`noiseSuppression`/
+     **`autoGainControl`** to both — AGC boosts a soft/distant speaker at capture time.
+  2. **Extraction** — `audio_extract.extract_audio_wav` now applies ffmpeg **`loudnorm`** (EBU R128)
+     before downmixing, as a backend safety net. Measured: a quiet webm (-45 dB) extracts to -24 dB
+     (+21 dB, a usable ASR level); default `dynaudnorm` left it unchanged (tested and rejected).
+  Combined with the earlier transcript-cleaning + richer-source selection, the post-interview
+  transcript and AI score now get real speech instead of silence.
+- **Why:** Quiet audio was the upstream bottleneck limiting every AI feature's accuracy.
+- **Files:** `backend/app/services/audio_extract.py` (loudnorm), the candidate and interviewer
+  interview pages (capture constraints).
+- **Verification:** `py_compile` OK; `tsc` clean; `loudnorm` verified end-to-end on a quiet
+  video+audio webm (-45 -> -24 dB); frontend restarted, backend auto-reloaded. Real-interview audio
+  quality left to manual QA. (Separate, not changed: the mic-off toggle legitimately disables the
+  track; `micEnabled=false` still records silence by design.)
+
+### 2026-11-27 — Fix: per-question scorecard conflated AI accuracy with interviewer rating
+- **What:** The per-question card looked buggy — e.g. "85/100 Needs Followup", "10/100 Strong Pass".
+  Root cause: the card titled "AI-Evaluated Question Scorecard" stacked the AI's `accuracy_score`
+  and the interviewer's own manual `rating` (strong_pass / needs_followup) as one unit, so when the
+  two legitimately disagreed it read as an inverted/contradictory score. Also `handleRateQuestion`
+  fabricated `accuracy_score = 80` when the AI hadn't evaluated (`?? 80`), producing fake "80/100".
+  Fixed: (1) the two signals are now shown distinctly and labeled ("AI accuracy" vs "Interviewer",
+  rating colour-coded), card retitled "Per-Question Scorecard"; (2) `?? 80` → `?? null` so an
+  un-evaluated answer shows "—" instead of a made-up 80; (3) same relabel in the PDF
+  ("AI accuracy: X/100 | Interviewer: <rating>").
+- **Why:** The rating is the interviewer's judgement, not the AI's — presenting them as one made a
+  correct, informative disagreement look like a bug, and the fabricated 80 was misleading.
+- **Files:** `frontend/src/app/interview/interviewer/[token]/page.tsx` (handler + scorecard render),
+  `backend/app/services/consolidated_report.py` (PDF labels).
+- **Verification:** `tsc` clean; backend `py_compile` OK; frontend restarted. Visual check in a real
+  interview left to manual QA.
+
+### 2026-11-27 — Report: "Decision Summary" block at the top for HR selection
+- **What:** Added a consolidated **Decision Summary** as the first section of the downloadable/
+  emailed PDF (`build_consolidated_report_pdf`). Pulls every signal into one at-a-glance block HR
+  reads first: Interview / AI Fit / Proctoring scores (proctoring with a Clean/Some flags/Needs
+  review band), the advisory lean + assessment confidence, the interviewer's own decision, and a
+  **"Key points for review"** list that auto-surfaces the things that should change or confirm a
+  decision — thin/pending interview score, AI mismatch flags, integrity needs-review, and
+  unconfirmed identity. Ends with an "advisory only, HR decides" disclaimer.
+- **Why:** The report data was already rich but the PDF buried the decision signals across sections;
+  HR needed one place that says "here's the whole picture and here's what to look at." Honors the
+  platform philosophy (AI = human-review aid, never an automated hire/reject).
+- **Files:** `backend/app/services/consolidated_report.py` (Decision Summary block only; data
+  layer unchanged — it already exposed every field used).
+- **Verification:** `py_compile` OK; generated a real PDF end-to-end (2522 bytes, no errors) — for a
+  session with a thin transcript + 0/100 integrity + uncertain identity it correctly listed all
+  three as key points. Sample PDF sent to the user. Backend auto-reloaded.
+
+### 2026-11-27 — AI score accuracy: clean recording transcript + prefer richer source
+- **What:** The auto Interview Score kept coming back "insufficient_data"/"—" on real interviews.
+  Root cause was the INPUT, not the scorer: the full-recording transcription (`transcribe_with_segments`,
+  whisper-1) had **no silence/hallucination filtering** (unlike the live chunk path), so near-silent
+  open-mic recordings came back as walls of "." plus whisper hallucination loops ("Nadia. Nadia…",
+  "Goodbye.", "Thank you."). The scorer then (correctly) judged the transcript as empty. Fixed two
+  ways:
+  1. **Clean recording segments** — new `_segment_is_noise` / `_clean_segments` in `transcription.py`
+     drop bare-punctuation segments, canned hallucinations (`_looks_hallucinated`), and collapse
+     short repeat-loops; `_transcribe_chunk` rebuilds the text from the surviving segments. Applies
+     to both candidate and interviewer recording tracks (so the merged transcript + analyze_qa
+     improve too). Verified on the real garbage: 9 noise segments → the 1 real answer kept.
+  2. **Prefer the richer source** — `_process_recordings_and_save` now compares the CANDIDATE word
+     count (`interview_scorer._candidate_word_count`) of the cleaned recording vs the live-transcript
+     snapshot and scores from whichever has more real candidate content (live stream wins when the
+     recording audio is poor); tagged in `interview_ai_evaluation.transcript_source`.
+- **Why:** The scorer is accurate given real content (sri ram=26.3); the bottleneck was garbage
+  transcription reaching it. Note: these fixes strip noise and pick the best source, but can't
+  invent content — a candidate must still actually answer (≥3 questions / ≥150 words) for a score.
+- **Files:** `backend/app/services/transcription.py` (segment cleaning),
+  `backend/app/api/v1/interviews.py` (candidate-word source selection).
+- **Verification:** `py_compile` OK; `_clean_segments` unit-checked on the real session's garbage
+  (dropped all "."/"Goodbye"/"Thank you", collapsed "Nadia" loop, kept the real answer); imports
+  resolve; backend restarted clean, `/health` 200. End-to-end accuracy left to manual QA with a
+  substantive interview.
+
+### 2026-11-27 — Proctoring tile coloured by score band (was always green)
+- **What:** The scorecard's Proctoring (integrity) tile was hard-coded emerald whenever a score
+  existed, so a 0/100 (heavily flagged) looked "good". Now coloured by band: ≥85 green "Clean",
+  60–84 amber "Some flags", <60 red "Needs review", with a one-word status label. Bands mirror the
+  backend (`compute_integrity_score` flags needs_review < 85).
+- **Why:** Integrity is 100=clean / 0=flagged; a low score must look alarming, not reassuring.
+- **Files:** `frontend/src/app/interview/interviewer/[token]/page.tsx` (Proctoring tile IIFE).
+- **Verification:** `tsc` clean; literal Tailwind colour classes (v4 picks them up). Frontend
+  restarted. No backend change — the integrity score itself is unchanged (fused proctoring signals,
+  `services/integrity.py`).
+
+### 2026-11-27 — Scorecard "⏳ AI scoring in progress" indicator + auto-refresh
+- **What:** Post-interview transcription + AI scoring runs in the background for ~30-60s after the
+  call ends, so the scorecard's Interview Score tile briefly showed only the interim live-eval
+  average (or "—"), making it look like the AI score was missing. Now the tile shows "⏳ AI
+  scoring… (interim shown)" / "⏳ Scoring…" while `transcript_status == "pending"`, "Scoring
+  unavailable" on "failed", and the normal score on "done". The open scorecard also re-fetches the
+  consolidated report every 5s while pending, so the real auto score lands on its own without the
+  interviewer closing/reopening the modal.
+- **Why:** A user ended a call, saw the interim 58/100 with no advisory block, and thought AI
+  scoring was broken — it was actually still running (and in that case the session was deleted mid-
+  processing before the score saved, a StaleDataError in the logs). Surfacing the pending state
+  removes the confusion.
+- **Files:** `backend/app/services/consolidated_report.py` (expose `transcript_status`),
+  `frontend/src/app/interview/interviewer/[token]/page.tsx` (tile states + poll-while-pending
+  effect).
+- **Verification:** backend `py_compile` OK; frontend `tsc` clean; `eslint` clean on changed file
+  (3 pre-existing timer issues only). Both restarted. Live behaviour (indicator → auto score) left
+  to manual QA.
+
+### 2026-11-26 — Tab-switch / window-blur now raise a live toast (like second-face)
+- **What:** Added `tab_switch` and `window_blur` to `CRITICAL_SIGNAL_TYPES` on the interviewer page
+  so a candidate switching browser tab or losing window focus pops the same over-the-call alert
+  toast that a second face already did. These signals were already captured and shown in the quiet
+  signals feed; they just never toasted.
+- **Why:** The interviewer asked to be alerted in the moment (so they can look and ask), not only
+  find it in the post-interview signal log.
+- **Files:** `frontend/src/app/interview/interviewer/[token]/page.tsx` (one Set).
+- **Verification:** `tsc --noEmit` clean; both strings are valid `SignalType`s (SIGNAL_LABELS).
+  Frontend restarted. Live toast behaviour left to manual QA. No backend/schema change.
+
+### 2026-11-26 — Crash-resilient interview finalization & scoring (candidate laptop dies mid-call)
+- **What:** When a candidate's laptop shut down mid-interview, the session was never scored — the
+  end scorecard showed "Interview Score — / No answers evaluated". Root cause: transcription +
+  scoring run only in `_process_recordings_and_save`, scheduled only by the candidate's
+  `POST /{id}/complete` (`require_session_token`). If the candidate's browser dies, `/complete`
+  never fires and the (already-saved, incrementally-uploaded) partial recording is orphaned. The
+  interviewer's "End Interview" did nothing server-side. Added three resilience layers:
+  1. **Durable live-transcript backup** — the in-memory live transcript (`_live_transcripts`) is
+     flushed to a new `interview_sessions.live_transcript_snapshot` JSONB column incrementally
+     (throttled ~5s) from the chunk path and the realtime relay, so a dropped interview still has a
+     transcript even if the recording is unusable or the backend restarts.
+  2. **Interviewer-triggered finalize** — new `POST /{id}/interviewer-complete`
+     (`require_interviewer_token`); the interviewer page's `endCall` now calls it (covers the manual
+     End Call AND `onPeerEnded` when the candidate drops). Idempotent.
+  3. **Auto-watchdog** — a background sweeper (mirrors the retention sweeper in `main.py`) finalizes
+     sessions stuck `in_progress` with no candidate activity for `interview_abandon_after_minutes`.
+  Scoring now picks the best source: re-transcribed recording (primary) else the live-transcript
+  snapshot (fallback); the chosen source is recorded in `interview_ai_evaluation.transcript_source`.
+  `finalized_reason` (candidate_complete | interviewer_ended | auto_timeout) is stored for audit.
+- **Why:** A mid-interview disconnect must not throw away everything the candidate answered.
+- **Schema:** `interview_sessions` + `live_transcript_snapshot` JSONB, `last_candidate_activity_at`
+  TIMESTAMPTZ (watchdog idle clock, stamped on candidate recording chunks), `finalized_reason`
+  VARCHAR. Idempotent startup `ALTER … ADD COLUMN IF NOT EXISTS` in `main.py` (PG + SQLite). Needs a
+  full backend restart (migration runs on restart, not on WatchFiles reload).
+- **Config:** `interview_abandon_sweep_enabled` (default True), `interview_abandon_after_minutes`
+  (10), `interview_abandon_sweep_interval_seconds` (120), `live_snapshot_min_persist_interval_seconds`
+  (5.0).
+- **Files:** `backend/app/models/interview.py`, `backend/app/main.py` (migrations + watchdog),
+  `backend/app/core/config.py`, `backend/app/api/v1/interviews.py` (snapshot helpers +
+  `_finalize_session_core` refactor + `interviewer-complete` + recording-optional post-processing
+  with snapshot fallback), `backend/app/api/v1/live_transcribe.py` (persist on finalize),
+  `frontend/src/lib/api.ts` (`interviewerCompleteInterview`),
+  `frontend/src/app/interview/interviewer/[token]/page.tsx` (`endCall` finalizes).
+- **Known limitation:** the live buffer is trimmed to the last ~250 utterances, so the snapshot
+  holds the most-recent ≤250 lines; the partial recording remains the full-length primary source.
+- **Verification:** `py_compile` all changed backend modules — OK. Backend restarted, `/health` 200,
+  startup clean, 3 new columns confirmed via `information_schema`. Snapshot renderer unit-checked to
+  emit the exact `[Candidate]`/`[Interviewer]` format `merge_transcripts`/`interview_scorer` expect;
+  watchdog import chain resolves. Frontend `tsc --noEmit` clean; `eslint` clean on changed files
+  (3 remaining issues are pre-existing, in untouched call-timer code). End-to-end crash test (hard-
+  close candidate tab → interviewer End / watchdog → scored from partial recording or snapshot)
+  left to manual QA.
+
+### 2026-11-24 — Interview scoring algorithm v1: auditable, two-pass, false pos/neg detection
+- **What:** Replaced the holistic single-call Interview Score (below, 2026-11-23) with a
+  **reproducible, code-computed algorithm**. The model no longer produces the overall number — it
+  only extracts per-question *evidence*; all arithmetic (aggregation, mismatch flags, confidence,
+  routing) is done in `interview_scorer.py`, so the score is auditable and leakage-free.
+- **Why:** The holistic score let the model emit the overall number (leakage) and couldn't surface
+  the two failure modes the user called out: **false negatives** ("knows it, explains it badly") and
+  **false positives** ("fluent but hollow"). Transcription also loses words, so an ASR-garbled
+  answer shouldn't be penalised, and follow-ups must be used to catch hollow knowledge.
+- **How it works (v1):**
+  - **Two passes** (user choice): pass 1 scores **Knowledge (K)** with an articulation-blind rubric
+    and fixes the question list (topic, is_followup, evidence tier none/generic/specific,
+    asr_suspect); pass 2 scores **Articulation (A)** for exactly those q_ids, ignoring correctness.
+    Two OpenAI calls, far less K↔A leakage.
+  - **Gate:** < `min_questions` (3) scored, or < `min_candidate_words` (150, counted in code from
+    `[Candidate]` lines), or model `enough_signal=false` → "Not scored" (overall None).
+  - **Aggregate:** `w = 1 × (0.5 if asr_suspect else 1)`; `K`,`A` weighted means;
+    `A_adj = A if A≥K else max(A, K−15)`; `overall = (1−wA)·K + wA·A_adj`. `wA` is one fixed value
+    for all roles (user choice), default **0.10** — weak articulation can cost at most wA×15 pts.
+  - **Flags:** possible_false_negative (K−A≥20 and ≥2 answers K≥60 & A≤50); possible_false_positive
+    (A−K≥20 and ≥50% generic/empty evidence); **follow-up collapse** (K drops ≥25 initial→follow-up
+    on the same topic — strongest hollow signal). Each flag carries evidence text.
+  - **Confidence (points, not model self-report):** ≥5 scored (+2) / 3–4 (+1); ≥2 follow-ups (+1);
+    knowledge stdev <20 (+1); ASR-suspect <10% (+1); no flags (+1) → High ≥5 / Medium 3–4 / Low ≤2,
+    with reasons.
+  - **Routing (advisory):** any flag OR low confidence → "Needs human review / follow-up probe";
+    else ≥70 Advance / ≥50 Borderline / else Below bar. **A flag always overrides the score lean.**
+    Nothing auto-rejects.
+  - Recruiter output: overall, **K and A shown separately**, confidence + reasons, flags + evidence,
+    lean — in the scorecard modal and the PDF.
+- **Tunable:** every threshold is in `config.py` as `interview_score_*` (gate, wA, 15-pt cap, ASR
+  0.5, 20/25/0.5 flag thresholds, 70/50 routing) — starting values, to be tuned on interviews where
+  a human disagreed with the AI.
+- **Deferred (noted, not built):** per-question **difficulty weighting** — weight defaults to 1
+  (neutral) because difficulty isn't persisted per question yet (the ASR 0.5 multiplier still
+  applies); and the **experience_mismatch** confidence drop (needs resume skill-years ↔ topic
+  mapping). Both can plug into the existing math without reshaping it.
+- **Files:** `backend/app/services/interview_scorer.py` (full v1 rewrite, two passes),
+  `backend/app/core/config.py` (`interview_score_*` settings), `consolidated_report.py` (K/A,
+  confidence, flags, lean in dict + PDF), `frontend/.../interviewer/[token]/page.tsx` (modal panel:
+  K/A tiles, confidence, flags, lean). Reuses the `interview_ai_evaluation` JSONB column (JSON shape
+  changed; no migration needed).
+- **Verification:** backend `py_compile` clean; frontend `tsc` clean; eslint clean on the new block
+  (2 pre-existing timer errors untouched). **Pending** (Docker down at build time): restart backend,
+  end-to-end `score_interview` run on a sample transcript, user manual test. Now 2 OpenAI calls per
+  completed interview.
+
+### 2026-11-23 — Feature: automatic post-interview AI Interview Score (dynamic scorecard)
+- **What:** The Consolidated Evaluation Scorecard now gets a **real, automatically-computed
+  Interview Score on every interview**, not just when the interviewer clicked "evaluate" on
+  questions live. When an interview finishes, a new AI pass reads the full merged transcript and
+  returns an overall 0–100 score + a breakdown (technical accuracy / depth / communication /
+  relevance), per-question scores, strengths, concerns, a 2–3 sentence summary, and an **advisory**
+  hiring lean. This is now the headline score; live per-question evaluations are shown as detail.
+- **Why:** The scorecard looked "static"/blank because its only real number came from live clicks,
+  which often don't happen — so most interviews showed "No answers evaluated". The frontend already
+  rendered values dynamically; the gap was the backend never producing a score automatically.
+- **How it works:** New `services/interview_scorer.py::score_interview(transcript, job_context)` —
+  deterministic `call_tool` (temp 0) over a forced tool schema. Honest fallbacks: transcript under
+  120 chars, model `enough_signal=false`, or any AI failure → `overall_score=None` +
+  `recommendation="insufficient_data"` (scorecard shows "Not scored", never a fake number). Stored
+  on a new nullable JSONB column `interview_sessions.interview_ai_evaluation`. Advisory only — never
+  auto-rejects (project design rule). Runs in `_process_recordings_and_save` right after
+  `analyze_qa`, best-effort (never breaks interview completion).
+- **Scorecard wiring:** `consolidated_report.build_consolidated_report` prefers the auto score for
+  `interview_qa_score` (`interview_score_source="auto"`), falls back to the live-eval average
+  (`"live"`), else `"none"`; exposes `interview_score_breakdown`, `interview_summary`,
+  `interview_recommendation`, `interview_strengths`, `interview_concerns`, `interview_auto_questions`.
+  PDF gained an "AI Interview Evaluation (advisory)" block. The interviewer scorecard modal gained a
+  matching breakdown/summary/strengths/concerns panel (only when source is "auto").
+- **Files:** `backend/app/services/interview_scorer.py` (new), `backend/app/models/interview.py`
+  (`interview_ai_evaluation` column), `backend/app/main.py` (idempotent `ADD COLUMN IF NOT EXISTS`),
+  `backend/app/api/v1/interviews.py` (import + wire into post-processing), `consolidated_report.py`
+  (headline source + breakdown + PDF), `frontend/.../interviewer/[token]/page.tsx` (advisory panel).
+- **Verification:** backend syntax OK (host `py_compile`); frontend `tsc --noEmit` clean; eslint on
+  the edited page clean for the new block (2 pre-existing timer errors untouched). **Pending** (Docker
+  was down at build time): run the startup ALTER (restart backend), `score_interview` function test on
+  a sample transcript, and a user manual end-to-end test. One extra OpenAI call per completed interview
+  (alongside the existing analyze_qa / voice / facial calls).
+
+### 2026-11-19 — TYH-015: Live Transcript — duplicated lines (echo cross-talk) suppressed
+- **What:** Added central near-duplicate suppression to the live-transcript buffer so a line that
+  closely repeats one already buffered within the last ~5s is dropped — whether it came from the
+  same speaker (chunk-boundary overlap / model re-emit) or the other speaker (one participant's
+  voice bleeding through the other's speakers and being transcribed a second time under the wrong
+  column, the main "both columns say everything" / "duplicated" symptom). The latency half of
+  TYH-015 ("current speech not detected properly") was already resolved by the 2026-11-18 instant
+  streaming transcription.
+- **Why:** Browser echo cancellation reduces but never eliminates cross-mic bleed; nothing
+  de-duplicated the merged feed, so QA (Subash/Sriram, 2026-11-16) saw the same utterance in both
+  speaker columns. Fixing it in `_append_live_transcript_item` covers **all** producers at once —
+  the realtime relay, the chunk fallback, both go through it.
+- **How it works:** `_is_duplicate_line` uses word-set Jaccard (≥0.82) over punctuation-stripped,
+  lowercased words, but only for utterances of ≥3 words (short genuine repeats like "yes"/"thank
+  you" are never swallowed) and only against lines within ±5000ms on the shared timeline
+  (a legitimately-repeated phrase minutes later is kept). `_append_live_transcript_item` now
+  returns `dict | None` (None = dropped); manual typed entries pass `dedup=False` so intentional
+  repeats always post. The realtime relay, on a dropped line, skips the column push + follow-up
+  trigger and sends an empty `final` so the echo's interim "typing" bubble clears instead of
+  lingering.
+- **Files:** `backend/app/api/v1/interviews.py` (`_dedup_words`, `_is_duplicate_line`,
+  `_append_live_transcript_item` dedup + `dict|None` return, manual push `dedup=False`),
+  `backend/app/api/v1/live_transcribe.py` (handle `None` from append).
+- **Verification:** `py_compile` clean on both files; backend reloaded, `/health` 200, frontend
+  200. Protocol re-probed against `gpt-live-transcribe` (multi-turn): deltas are incremental,
+  `item_id` constant, no `.completed` ever — confirms the silence finaliser is the only committer
+  and the dup source is cross-mic, not the model. Six-case unit check passed: echo across speakers
+  dropped; distinct line kept; <3-word repeats kept; >5s-apart identical lines kept; same-speaker
+  verbatim repeat dropped; `dedup=False` manual entry kept. Backend-only change — no frontend
+  rebuild needed (reuses the existing empty-`final` interim-clear path). Pending user manual test.
+
+### 2026-11-19 — Fix: Consolidated Scorecard showed template/placeholder values, not real scores
+- **What:** The scorecard modal now shows **real** values, adds a genuine **Interview Score**, and
+  always loads live data when opened.
+- **Why (root cause):** (1) The modal had **hardcoded fake fallbacks** — when a real value was null
+  it rendered invented numbers (`85/100` fit, `Clean (100)` proctoring, `Proceed` decision, `?? 85`
+  per question), so an unscored candidate looked like 85/100. (2) Two of the three "View
+  Consolidated Scorecard" buttons opened the modal with `setShowScorecard(true)` **without fetching**
+  the report, so even real data never loaded on those paths (only the auto-open after call-end
+  fetched it).
+- **How:**
+  - **Backend (`services/consolidated_report.py`):** compute `interview_qa_score` = average AI
+    accuracy across the questions actually evaluated this interview (+ `evaluated_questions_count`),
+    `None` when nothing was evaluated. Added both to the report dict and a new "Interview Q&A Score"
+    line to the PDF banner; the PDF's absent-value labels made honest ("Not Scored" / "Pending" /
+    "No decision").
+  - **Frontend (`interview/interviewer/[token]/page.tsx`):** both "View Consolidated Scorecard"
+    buttons now call `loadConsolidatedReport` (fetch then open). Modal metrics rebuilt to 4 tiles —
+    **Interview Score** (real, with "N answers scored"), AI Fit (Resume), Proctoring, Interviewer
+    Read — each showing an honest state ("—/No answers evaluated", "Not scored", "Pending",
+    "Pending") in muted grey instead of a fake number. Per-question accuracy shows "—" when null
+    instead of `85`.
+  - Note: "30/100 · Strong Pass" seen in the old card is real data — the AI accuracy (30) beside the
+    rating the **interviewer** clicked (Strong Pass); not a bug, just interviewer input.
+- **Verification:** backend `py_compile` OK; `build_consolidated_report` over real sessions returns
+  real `interview_qa_score` (e.g. 55.0 from 2 answers, None when none) + builds the PDF; frontend
+  `tsc` 0, eslint clean (pre-existing page errors only); services healthy after restart. **Live
+  check pending (manual).**
+
+### 2026-11-19 — Feature: answer-driven follow-up questions (understand the response, suggest 1–3)
+- **What:** The live answer evaluator now (a) works with OR without an active question, (b) suggests
+  **up to 3 ranked follow-ups** grounded in what the candidate actually said (not just a missing
+  keyword), and (c) each follow-up is **clickable → becomes the Active Question**. Builds on the
+  instant `candidate_turn` trigger from the streaming-transcription feature.
+- **Why:** The old `/evaluate-live-answer` produced a single follow-up and only ran when a suggested
+  question was selected — so during open conversation it did nothing. User wanted the system to
+  understand the candidate's response and suggest follow-ups from it.
+- **How — backend (`services/answer_evaluator.py`):** two modes, still ONE OpenAI call per turn.
+  *Question mode* (question present): existing scoring + `suggested_followups` (array 1–3) grounded
+  in the answer. *Free-form mode* (no question): new `FREEFORM_FOLLOWUP_TOOL` returns an
+  `understanding` (what they claimed) + 1–3 follow-ups; scoring fields come back null/empty. One
+  normalized response shape via `_shape(...)` with a `mode` field; `suggested_followup` (singular)
+  kept = `followups[0]` for back-compat. Graceful heuristic fallback on API failure, per mode.
+  `EvaluateLiveAnswerRequest.question_id/question_text` made Optional (`schemas/interview.py`); the
+  route passes them through unchanged.
+- **How — frontend (`interview/interviewer/[token]/page.tsx`):** `AnswerEvaluation` gained `mode` +
+  `suggested_followups` (accuracy/verdict/depth now nullable). `runAnswerEvaluation` no longer bails
+  without an active question — it sends the question fields only when one is selected, else free-form.
+  The instant `onCandidateTurn` trigger now skips trivial turns (<6 words) to cap cost. New
+  `askFollowup(text)` promotes a follow-up to the Active Question. UI: the Active Question card lists
+  up to 3 clickable follow-ups; a new "💡 Live Follow-ups" box (with a "They said:" understanding
+  line) shows when no question is active.
+- **Verification:** backend `py_compile` OK; functional test of both modes against the real API —
+  question mode scored a vague answer 10/superficial with probing follow-ups; free-form produced an
+  accurate understanding + 3 sharp follow-ups ("super fast" → "how did you measure performance?").
+  Frontend `tsc` 0; eslint clean (pre-existing page errors only); both services healthy after
+  restart. **Live call test pending (manual).**
+
+### 2026-11-18 — Feature: instant streaming live transcription (Route A) + instant follow-ups
+- **What:** Replaced the ~12s-latency live transcript (12s audio chunks → upload → transcribe →
+  2.5s poll) with **sub-second streaming** over a WebSocket, and made the interviewer's suggested
+  **follow-up** fire the instant a candidate finishes a turn instead of on a 3.5s debounce. Behind a
+  feature flag, with the old chunk pipeline kept as an automatic fallback.
+- **Why:** User reported the transcript lagged badly; wanted it instant plus live follow-up
+  questions off the candidate's answers.
+- **How — architecture (backend relay, API key never leaves the server):** each interview side opens
+  `WS /interviews/{id}/ws/transcribe?token=..&role=..`; the backend relays that side's mic (PCM16
+  mono 24kHz) to a per-connection OpenAI realtime transcription session and fans transcript events
+  to the interviewer's socket. Mirrors `signaling.py` (query-param token auth via the shared
+  `_authorize`, in-memory per-session room registry, single-process assumption).
+- **OpenAI protocol (verified end-to-end against the account's key, not just docs):** GA shape —
+  `wss://api.openai.com/v1/realtime?intent=transcription`, `Authorization` header ONLY (the
+  `OpenAI-Beta: realtime=v1` header is rejected as `beta_api_shape_disabled`); configure with
+  `session.update` type `transcription`, audio `{type:"audio/pcm",rate:24000}` + transcription
+  model. Model **`gpt-live-transcribe`** streams word-by-word *during* speech (~1.4s first word);
+  `gpt-4o-transcribe`/`-mini` only emit after the turn ends (~7s). The live model emits ONLY
+  `conversation.item.input_audio_transcription.delta` under one constant `item_id` — no completion
+  or VAD events — so **turn finalization is ours**: finalize on a ~1.5s gap in the delta stream.
+- **Files (backend):** new `services/realtime_transcribe.py` (async `websockets` client; yields
+  typed `(delta|final, text)` events; no new deps — `websockets` ships with `uvicorn[standard]`);
+  new `api/v1/live_transcribe.py` (WS relay: uplink audio→OpenAI, downlink→interviewer, silence
+  finalizer, candidate-turn signal, fallback on flag-off/connect-fail/upstream-drop; reuses
+  `interviews._append_live_transcript_item` / `_live_timeline_offset_ms` and
+  `transcription._looks_hallucinated`); registered in `api/v1/__init__.py`; two config fields in
+  `core/config.py` (`openai_realtime_model="gpt-live-transcribe"`,
+  `live_realtime_transcription_enabled=True`).
+- **Files (frontend):** new `public/worklets/pcm-downsampler.js` (AudioWorklet: Float32→PCM16,
+  downsample to 24kHz, 40ms frames); new `lib/useRealtimeTranscribe.ts` (mic→worklet→WS, renders
+  streaming deltas/finals, `onCandidateTurn` trigger, `fellBack` to revert to chunk path);
+  `components/LiveTranscriptFeed.tsx` gained an `interims` prop (live "typing" bubble, keeps the
+  TYH-017 panel-only scroll); interviewer page uses the realtime hook as the display source + fires
+  `runAnswerEvaluation` instantly on `candidate_turn` (poll + chunk `useLiveSpeech` + 3.5s debounce
+  now run only when `fellBack`); candidate page streams via the realtime hook, `useLiveSpeech` only
+  when `fellBack`.
+- **Cost note:** realtime is billed per minute of audio for BOTH sides for the whole call
+  (materially more than the chunk path). Flag off → everything falls back to the chunk pipeline.
+- **Verification:** backend `py_compile` OK + import check (route registered, 80 api routes); live
+  probes confirmed GA shape/model/events; **full backend WS relay integration test** against an
+  existing session streamed TTS speech on a candidate socket and the interviewer socket received 18
+  streaming deltas → accurate `final` → `candidate_turn` (no DB writes). Frontend `tsc` 0; `eslint`
+  clean on both new files (pre-existing page errors unchanged); worklet served 200
+  `application/javascript`; both services healthy after restart. **Live 2-browser call test pending
+  (manual).**
+
+### 2026-11-18 — TYH-017: Live Transcript scrolled the whole page instead of just the panel
+- **What:** In the interviewer Command Center, each new live-transcript line now auto-scrolls
+  **only inside the transcript panel**; the rest of the page stays put.
+- **Why (root cause):** `LiveTranscriptFeed` auto-scrolled with
+  `bottomRef.scrollIntoView({ behavior: "smooth" })`. `scrollIntoView` brings the target into
+  view by scrolling *every* scrollable ancestor — including the page/window — so on each
+  incoming chunk the whole Command Center jumped upward.
+- **How:** Put a ref on the panel's own scroll container (the `overflow-y-auto max-h-[360px]`
+  div) and scroll it with `el.scrollTo({ top: el.scrollHeight })` instead of `scrollIntoView`,
+  which can only move that one element. Added a "near bottom" guard (within 80px) so scrolling
+  up to re-read earlier dialogue isn't yanked back down by the next line. Removed the now-unused
+  `bottomRef` sentinel div.
+- **Files:** `frontend/src/components/LiveTranscriptFeed.tsx`.
+- **Verification:** `tsc --noEmit` exit 0; `eslint` on the file exit 0. Only usage is the
+  interviewer page; it was the only `scrollIntoView` in the frontend. Live scroll behavior to be
+  confirmed in manual test.
+
+### 2026-11-18 — TYH-018: validate the Identity check (no more false "recorded successfully")
+- **What:** The candidate Identity check now validates its fields. The voice recorder only
+  reports success when real audio was captured; submission requires a non-empty ID, a liveness
+  capture that actually detected motion, and an audible voice sample. Added a non-blocking
+  "sounds faint" hint, and a backend guard against empty uploads.
+- **Why (root cause):** `recordVoiceSnippet`'s `onstop` unconditionally set the blob and showed
+  "Voice sample recorded successfully!" with no check that anything was recorded — a silent/empty
+  capture (muted mic, no audio) still passed. The Continue button only checked each field
+  *existed*, not that it had content, and never required liveness to pass.
+- **How:**
+  - New `audioLoudnessRms()` decodes the sample and computes RMS. Below `VOICE_SILENCE_FLOOR`
+    (0.005) → rejected as silent ("we couldn't hear anything"); below `VOICE_QUIET_HINT` (0.02)
+    → accepted with a faint hint; otherwise success. Floor is deliberately low so a **noisy room
+    still passes** — we don't false-reject on ambient noise (voice-match quality stays a
+    human-review signal downstream, never an auto-reject). If decode fails, falls back to a size
+    check. `voiceBlob` is only set once the sample clears the silence check.
+  - `submit()` now validates ID + liveness-passed + audible voice with a clear message; the
+    Continue button is gated on all of them (including `livenessPassed`).
+  - Backend `/identity-check` rejects empty `id_document` / `selfie` / `voice_enrollment` (422)
+    so a direct API call can't store empty files as "verified".
+- **Files:** `frontend/src/app/interview/[token]/page.tsx`, `backend/app/api/v1/interviews.py`.
+- **Verification:** backend `py_compile` clean; frontend `tsc --noEmit` 0; no new eslint
+  (pre-existing impure-render/ref lint untouched). Pending HR manual test.
+
+### 2026-11-18 — TYH-019: remove the misleading "close tab" buttons on interview finish
+- **What:** Removed the tab-closing buttons from both interview finish screens — the candidate
+  "Close" button, the interviewer in-call "Close this tab" button, and the scorecard
+  "Finish & Close Tab" button — replacing each with a static, honest line ("You can close this
+  tab when you're done…"). The scorecard's "Close" (dismisses the overlay) and "Download PDF"
+  stay. Removed the now-dead `handleClose`/`handleCloseTab`/`closeFailed` code.
+- **Why (not fixable):** TYH-019 asked for the tab to close automatically, but a tab opened from
+  a pasted interview link is **not script-closable** — Chrome (by security design) refuses
+  `window.close()` for any tab a script didn't open via `window.open()`. No code can force it.
+  The old buttons therefore promised something the browser forbids and just surfaced a "close it
+  yourself" message, which read as broken. Honest static text resolves the confusion.
+- **Files:** `frontend/src/app/interview/[token]/page.tsx`,
+  `frontend/src/app/interview/interviewer/[token]/page.tsx`.
+- **Verification:** `tsc --noEmit` 0; no new eslint (pre-existing call-timer/ref lint untouched).
+  Pending HR manual test.
+
+### 2026-11-17 — TYH-020: Job Title on Schedule Interview → AI-suggested Q&A + Refresh
+- **What:** The "Schedule an interview" form now captures a **Job Title** (required text field).
+  It's stored on the interview session and used to tailor the interviewer panel's AI-suggested
+  questions. Added a **Refresh** button in the panel's question bank that re-rolls a fresh set.
+- **Why:** TYH-020 — scheduling only captured a candidate name, so with no linked Job the AI
+  fell back to a generic "Technical Specialist" and produced generic questions.
+- **How:**
+  - Backend: new nullable `job_title` column on `interview_sessions` (model + idempotent
+    `ADD COLUMN IF NOT EXISTS` in both the Postgres and SQLite startup migrations). `SessionCreate`
+    /`SessionOut` carry `job_title`; `create_session` persists it. The suggested-questions route
+    now prefers a linked Job's title, else the typed `job_title`, else the fallback, and takes a
+    `refresh` query param that bypasses the in-memory cache. `generate_suggested_questions` gained
+    a `vary` flag that raises temperature + drops the fixed seed so Refresh returns a genuinely
+    different set.
+  - Frontend: required "Job title" field on `interviews/new` (sent as `job_title`); interviewer
+    panel's question fetch extracted into `loadSuggestedQuestions(refresh)` with a Refresh button
+    and a refreshing state.
+  - **Report:** the consolidated evaluation report/PDF showed "Role / Job: N/A" because it only
+    read a linked Job's title. It now falls back to the typed `session.job_title`, and the
+    on-screen scorecard modal header shows "· Role: <title>" too.
+- **Files:** `backend/app/models/interview.py`, `backend/app/schemas/interview.py`,
+  `backend/app/api/v1/interviews.py`, `backend/app/services/question_generator.py`,
+  `backend/app/services/consolidated_report.py`, `backend/app/main.py`;
+  `frontend/src/lib/types.ts`, `frontend/src/app/interviews/new/page.tsx`,
+  `frontend/src/app/interview/interviewer/[token]/page.tsx`.
+- **Verification:** backend `py_compile` clean; `job_title` column confirmed in DB; frontend
+  `tsc --noEmit` 0, no new eslint issues; app restarted healthy. Pending HR manual test.
+
 ### 2026-11-16 — Ad-hoc: "Finish & Close Tab" showed a failure message on the scorecard
 - **What:** On the interviewer Consolidated Evaluation Scorecard, clicking **Finish & Close
   Tab** left a greyed "Can't close this automatically — go ahead and close the tab yourself"

@@ -26,6 +26,9 @@ class InterviewSession(Base):
     )
     candidate_name = Column(String, nullable=False)
     job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id"), nullable=True)
+    # Free-text role title captured at scheduling (TYH-020). Used to tailor AI-suggested
+    # interview questions when the session isn't linked to a full Job record.
+    job_title = Column(String, nullable=True)
 
     join_token = Column(String, unique=True, nullable=False)
     status = Column(Enum(SessionStatus), nullable=False, default=SessionStatus.scheduled)
@@ -93,6 +96,27 @@ class InterviewSession(Base):
     # Per-question GPT evaluations, accuracy scores, and interviewer "then & there" ratings
     qa_evaluations = Column(JSON, nullable=False, default=list)
 
+    # Automatic post-interview AI evaluation computed from the full transcript when the interview
+    # finishes: overall_score, breakdown{technical_accuracy,depth,communication,relevance},
+    # per_question[], strengths[], concerns[], summary, recommendation (advisory). This is the
+    # headline Interview Score on the Consolidated Scorecard; live qa_evaluations are shown as
+    # detail. None until the post-processing task has run. See services/interview_scorer.py.
+    interview_ai_evaluation = Column(JSON, nullable=True)
+
+    # Crash resilience (candidate laptop dies mid-interview): the live in-memory transcript
+    # (_live_transcripts) is flushed here incrementally so a dropped interview still has
+    # something to score from even if the partial recording is unusable or the backend
+    # restarts. Holds the most-recent buffered utterances; the partial recording remains the
+    # full-length primary source. See api/v1/interviews.py (_persist_live_snapshot).
+    live_transcript_snapshot = Column(JSON, nullable=True)
+    # Stamped whenever the candidate uploads a recording/transcript chunk — the abandonment
+    # watchdog's idle clock (main.py). None until the first candidate activity.
+    last_candidate_activity_at = Column(DateTime(timezone=True), nullable=True)
+    # How the session was finalized: "candidate_complete" (normal /complete),
+    # "interviewer_ended" (interviewer ended the call), or "auto_timeout" (watchdog swept an
+    # abandoned session). Audit trail for why scoring ran without a candidate /complete.
+    finalized_reason = Column(String, nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
@@ -141,6 +165,13 @@ class SignalType(str, enum.Enum):
     devtools_open = "devtools_open"
     screen_share_partial = "screen_share_partial"
     screen_share_stopped = "screen_share_stopped"
+    # Recorded once, at the end, when the candidate never shared their screen at all.
+    # Screen sharing used to be mandatory before joining, so a reviewer could assume every
+    # interview had one; now that it is optional and requested on demand, its absence is
+    # worth showing on the timeline as context. Deliberately low-weight and listed in
+    # LOW_SIGNAL_ALONE (services/integrity.py) — not sharing is a normal choice, and this
+    # must never flag a session on its own.
+    screen_share_never = "screen_share_never"
     location_mismatch = "location_mismatch"
     # DOM-signature heuristic (lib/extensionDetection.ts) for AI answer-helper browser
     # extensions (Monica AI, Sider, Merlin, and similar ChatGPT-sidebar-style tools)
@@ -148,6 +179,22 @@ class SignalType(str, enum.Enum):
     ai_extension_detected = "ai_extension_detected"
     # Teleprompter / script-reading saccade eye scanning detection
     teleprompter_reading = "teleprompter_reading"
+    # The page's own visibility/focus reporting has been replaced (lib/extensionDetection.ts
+    # detectProctoringTamper) — how anti-blur and "tab focus faker" extensions suppress the
+    # tab_switch / window_blur / fullscreen_exit signals. Weighted heavily: unlike a glance
+    # off-screen this has no innocent explanation, and its purpose is to blind the other
+    # checks, so the absence of those signals afterwards means nothing.
+    proctoring_tamper_detected = "proctoring_tamper_detected"
+    # Iris-level gaze (frontend lib/gazeEstimation.ts): the eyes held below the screen line
+    # for several seconds at a stretch, which is the posture of reading something on the
+    # desk, in the lap, or on a phone. Distinct from gaze_off_screen, which now covers any
+    # direction and fires on brief glances too.
+    #
+    # Listed in LOW_SIGNAL_ALONE (services/integrity.py): reading paper notes looks exactly
+    # the same to a camera, so this must never flag a session by itself. It earns its place
+    # by being surfaced live to the interviewer, who can see the context the model cannot
+    # and simply ask what the candidate is looking at.
+    sustained_downward_gaze = "sustained_downward_gaze"
 
 
 class SignalEvent(Base):

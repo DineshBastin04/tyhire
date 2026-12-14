@@ -19,7 +19,7 @@ from app.schemas.candidate import (
     OverrideRequest,
     ScreeningDetailsRequest,
 )
-from app.services import dedupe, knockout, scoring, storage, triage
+from app.services import dedupe, experience, knockout, scoring, storage, triage
 from app.services.fit_report import build_fit_report_pdf
 from app.services.resume_parser import parse_resume
 from app.services.text_extract import extract_text
@@ -152,6 +152,15 @@ async def upload_resumes(
             candidate.phone = profile.get("phone")
             candidate.notice_period_days = profile.get("notice_period_days")
             candidate.expected_salary = profile.get("expected_salary")
+            candidate.experience_analysis = experience.analyze_experience(profile)
+
+            # Candidates added earlier in THIS batch are still pending: the session is
+            # created with autoflush=False, so the query inside find_duplicate would only
+            # see rows from previous uploads. Without this flush, uploading the same person
+            # twice in one batch scored both copies independently — and because scoring is
+            # not deterministic, the same resume came back with two different results.
+            # Flushing also assigns their primary keys, which is_duplicate_of needs below.
+            db.flush()
 
             duplicate = dedupe.find_duplicate(
                 db, job_id, candidate.email, candidate.phone, candidate.full_name
@@ -419,6 +428,125 @@ def override_candidate(
         },
     ))
 
+    db.commit()
+    db.refresh(candidate)
+    return candidate
+
+
+@router.post("/candidates/{candidate_id}/rescore", response_model=CandidateOut)
+def rescore_candidate(
+    candidate_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_hr_user: dict = Depends(require_hr_auth),
+):
+    """Re-reads the stored resume and regenerates the AI evaluation for one candidate.
+
+    Every other scoring path is guarded by `fit_score is None`, so a candidate is scored
+    exactly once, at upload, and never again. That was fine while the rubric was fixed, but
+    the scoring cache is deliberately keyed on a PROMPT_VERSION whose stated purpose is that
+    raising it "re-scores everything under the new rubric" — which nothing could actually
+    trigger. A rubric fix landed and the candidate who prompted it kept showing the old
+    answer, with re-uploading blocked by duplicate detection.
+
+    Re-extracts and re-parses rather than only re-scoring, so a parser fix lands too. The
+    resume file is the one on disk from the original upload, so this re-reads the same
+    document rather than asking HR to find it again.
+
+    Deliberately leaves HR's own decisions alone: override_bucket, manual_score_adjustment
+    and archive state are human judgements about a person, not model output, and must not
+    be reset by re-running a model.
+    """
+    candidate = db.get(Candidate, candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    job = db.get(Job, candidate.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found for this candidate")
+
+    try:
+        content = storage.read_file(candidate.resume_file_path)
+    except (OSError, FileNotFoundError):
+        raise HTTPException(
+            status_code=409,
+            detail="The stored resume file for this candidate is missing, so it cannot be re-evaluated.",
+        )
+
+    try:
+        resume_text, ocr_used = extract_text(
+            os.path.basename(candidate.resume_file_path), content
+        )
+        profile = parse_resume(resume_text)
+    except Exception as exc:  # noqa: BLE001 - reported to HR rather than a 500
+        raise HTTPException(status_code=502, detail=f"Could not re-read this resume: {exc}")
+
+    # Everything that can fail happens before the candidate is touched. Scoring is two
+    # network calls to a third party and fails for ordinary reasons — a rate limit, an
+    # exhausted quota — and a half-applied re-score (new profile, old scores, or scores
+    # wiped and not replaced) would be worse than not having run it at all. The session
+    # would discard the pending changes on close anyway; not making them is clearer than
+    # relying on that.
+    failed, reasons = knockout.check_knockout(profile, job)
+    scored = None
+    if not failed:
+        try:
+            scored = scoring.score_candidate(profile, job)
+        except Exception as exc:  # noqa: BLE001 - reported to HR rather than a 500
+            raise HTTPException(status_code=502, detail=f"Re-scoring failed: {exc}")
+
+    previous_score = candidate.fit_score
+
+    candidate.ocr_fallback_used = ocr_used
+    candidate.parsed_profile = profile
+    candidate.full_name = profile.get("full_name")
+    candidate.email = profile.get("email")
+    candidate.phone = profile.get("phone")
+    # Screening details HR typed in by hand outlive a re-parse: the resume never stated
+    # them, which is why they were entered manually in the first place (TYH-004).
+    if profile.get("notice_period_days") is not None:
+        candidate.notice_period_days = profile.get("notice_period_days")
+    if profile.get("expected_salary") is not None:
+        candidate.expected_salary = profile.get("expected_salary")
+    candidate.experience_analysis = experience.analyze_experience(profile)
+
+    candidate.knockout_failed = failed
+    candidate.knockout_reasons = reasons
+
+    if failed:
+        candidate.bucket = "declined"
+        candidate.fit_score = None
+        candidate.technical_score = None
+        candidate.communication_score = None
+    else:
+        (
+            score,
+            tech_score,
+            comm_score,
+            score_reasons,
+            breakdown,
+            skills_breakdown,
+            profession_fit,
+        ) = scored
+        candidate.fit_score = score
+        candidate.technical_score = tech_score
+        candidate.communication_score = comm_score
+        candidate.score_reasons = score_reasons
+        candidate.score_breakdown = breakdown
+        candidate.skills_breakdown = skills_breakdown
+        candidate.profession_fit = profession_fit
+        _apply_bucket_from_score(candidate, job)
+
+    db.add(candidate)
+    db.add(AuditLog(
+        candidate_id=candidate.id,
+        actor=f"hr:{current_hr_user['email']}",
+        action="rescore",
+        detail={
+            "previous_fit_score": previous_score,
+            "new_fit_score": candidate.fit_score,
+            "knockout_failed": failed,
+        },
+    ))
     db.commit()
     db.refresh(candidate)
     return candidate

@@ -1,5 +1,6 @@
 import os
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -11,14 +12,18 @@ from app.models.job import Job
 from app.schemas.job import (
     JobArchiveRequest,
     JobCreate,
+    JobDeleteRequest,
+    JobExtractRequest,
+    JobExtractResponse,
     JobOut,
     JobSuggestRequest,
     JobSuggestResponse,
     JobUpdate,
 )
+from app.models.job import JobLevel, WorkMode
 from app.models.interview import InterviewSession
 from app.services import storage
-from app.services.jd_suggestion import suggest_job_description
+from app.services.jd_suggestion import extract_job_fields, suggest_job_description
 
 router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(require_hr_auth)])
 
@@ -47,12 +52,64 @@ def create_job(
 @router.post("/suggest", response_model=JobSuggestResponse)
 def suggest_job(payload: JobSuggestRequest):
     try:
-        return suggest_job_description(payload.title, payload.draft_jd_text)
+        return suggest_job_description(
+            payload.title,
+            payload.draft_jd_text,
+            requirements_notes=payload.requirements_notes,
+            required_skills=payload.required_skills,
+            level=payload.level.value if payload.level else None,
+            work_mode=payload.work_mode.value if payload.work_mode else None,
+            min_years_experience=payload.min_years_experience,
+            allowed_locations=payload.allowed_locations,
+            max_notice_period_days=payload.max_notice_period_days,
+        )
     except Exception as exc:  # noqa: BLE001 - OpenAI errors, a missing tool call, bad JSON, etc.
         raise HTTPException(
             status_code=502,
             detail="Could not generate a job description suggestion right now — try again in a moment.",
         ) from exc
+
+
+def _coerce_enum(raw, enum_cls):
+    """The model is told to return one of the enum's values (or null), but a forced tool call
+    can still hand back something slightly off ('Remote', 'full-time', ''). Rather than let
+    that 500 the whole extraction, an unrecognised value becomes None — the form just leaves
+    that one dropdown on its default for the recruiter to set."""
+    if raw is None:
+        return None
+    try:
+        return enum_cls(str(raw).strip().lower())
+    except ValueError:
+        return None
+
+
+@router.post("/extract", response_model=JobExtractResponse)
+def extract_job(payload: JobExtractRequest):
+    """Reads a JD the recruiter already has and returns the structured fields to pre-fill the
+    create-job form (the reverse of /suggest). Best-effort: a failure here just means the
+    recruiter fills the form by hand, so nothing is persisted and no job is touched."""
+    try:
+        raw = extract_job_fields(payload.jd_text)
+    except Exception as exc:  # noqa: BLE001 - OpenAI errors, a missing tool call, bad JSON, etc.
+        raise HTTPException(
+            status_code=502,
+            detail="Could not read that job description right now — try again, or fill the form in by hand.",
+        ) from exc
+
+    # Enums are coerced defensively; the rest of the fields are optional on the response model,
+    # so anything the model omitted simply stays unset and that part of the form is left blank.
+    return JobExtractResponse(
+        title=(raw.get("title") or None),
+        required_skills=raw.get("required_skills") or [],
+        secondary_skills=raw.get("secondary_skills") or [],
+        min_years_experience=raw.get("min_years_experience"),
+        level=_coerce_enum(raw.get("level"), JobLevel),
+        work_mode=_coerce_enum(raw.get("work_mode"), WorkMode),
+        allowed_locations=raw.get("allowed_locations") or [],
+        max_notice_period_days=raw.get("max_notice_period_days"),
+        salary_min_lpa=raw.get("salary_min_lpa"),
+        salary_max_lpa=raw.get("salary_max_lpa"),
+    )
 
 
 @router.get("", response_model=list[JobOut])
@@ -100,17 +157,28 @@ def update_job(
         and job.salary_band_max is not None
         and job.salary_band_min > job.salary_band_max
     ):
-        raise HTTPException(status_code=400, detail="salary_band_min must not exceed salary_band_max")
+        raise HTTPException(status_code=400, detail="Minimum salary must not be greater than the maximum")
 
     # Same reasoning as above, mirroring JobCreate's _weights_sum_to_one — a partial update
-    # touching only one weight field would otherwise leave the other three (carried over
-    # from the existing job) summing to something scoring.score_candidate never expected.
+    # touching only one weight field would otherwise leave the others (carried over from the
+    # existing job) summing to something scoring.score_candidate never expected.
+    #
+    # All five categories are counted. Communication was added as a fifth weighted category
+    # after this check was written and never added here, so the total always came up short
+    # by exactly that weight and every save was rejected — a job created through the current
+    # form (which spreads weight across all five) could never be edited again. Legacy jobs
+    # are unaffected: their communication weight is 0.0 and the other four already sum to 1.
     weight_total = (
-        job.weight_skills + job.weight_experience + job.weight_education + job.weight_certifications
+        job.weight_skills
+        + job.weight_experience
+        + job.weight_education
+        + job.weight_certifications
+        + (job.weight_communication or 0.0)
     )
     if abs(weight_total - 1.0) > 0.01:
         raise HTTPException(
-            status_code=400, detail=f"Sub-score weights must sum to 1.0 (got {weight_total})"
+            status_code=400,
+            detail=f"Sub-score weights must sum to 1.0 (got {weight_total:.2f})",
         )
 
     db.add(job)
@@ -207,21 +275,34 @@ def unarchive_job(
 @router.delete("/{job_id}")
 def delete_job(
     job_id: uuid.UUID,
+    payload: Optional[JobDeleteRequest] = None,
     db: Session = Depends(get_db),
     current_hr_user: dict = Depends(require_hr_auth),
 ):
-    """Permanently removes a job AND every candidate attached to it — a deliberate cascade,
-    unlike the single-candidate delete flow (which requires archiving each one first).
+    """Permanently removes a job AND every candidate attached to it — a deliberate cascade.
     Deleting a job's posting without its applicant pipeline would just leave those
     candidates orphaned with a dangling job reference and nothing meaningful to attach them
-    to, so this is treated as removing one unit (job + its pipeline), not two."""
+    to, so this is treated as removing one unit (job + its pipeline), not two.
+
+    Works on an active job as well as an archived one: an unarchived job is archived here
+    first, the same way delete_candidate does it (api/v1/candidates.py). That keeps the
+    audit trail identical to the explicit archive-then-delete flow — the archive is still
+    its own log entry — while costing HR one click instead of two for a job they have
+    already confirmed they want gone."""
     job = db.get(Job, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+
     if not job.archived:
-        raise HTTPException(
-            status_code=400, detail="Job must be archived before it can be permanently deleted."
-        )
+        reason = (payload.reason if payload else None) or "Archived as part of deleting the job"
+        job.archived = True
+        job.archived_reason = reason
+        db.add(job)
+        db.add(AuditLog(
+            actor=f"hr:{current_hr_user['email']}",
+            action="archive_job",
+            detail={"job_id": str(job_id), "reason": reason},
+        ))
 
     candidates = db.query(Candidate).filter(Candidate.job_id == job_id).all()
     resume_paths = [c.resume_file_path for c in candidates]

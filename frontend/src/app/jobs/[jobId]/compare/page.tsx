@@ -346,7 +346,7 @@ function ComparisonTable({ rows }: { rows: ComparisonTableRow[] }) {
         ),
     },
     {
-      label: "Integrity (review context)",
+      label: "Cheating risk (review context)",
       render: (r) =>
         r.interview?.integrity_needs_review ? (
           <span className="text-amber-700">Needs review</span>

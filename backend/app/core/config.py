@@ -5,6 +5,20 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://hr_tool:hr_tool@localhost:5432/hr_tool"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o"
+
+    # Realtime streaming live transcription (api/v1/live_transcribe.py). gpt-live-transcribe
+    # streams text word-by-word *during* speech (~1.4s to first word), which is what makes the
+    # live transcript feel instant; gpt-4o-transcribe only emits after a turn ends (~7s) and is
+    # the model the ~12s chunk-upload fallback path already uses. When the flag is off (or the
+    # realtime WS fails to connect) clients transparently fall back to that chunk path, so turning
+    # this off is safe. Realtime is billed per minute of audio for BOTH sides of the call.
+    openai_realtime_model: str = "gpt-live-transcribe"
+    live_realtime_transcription_enabled: bool = True
+    # Pin the live transcription language (ISO-639-1), same as the recording path pins "en":
+    # without it the realtime model auto-detects and mis-transcribes accented English into another
+    # script (e.g. Telugu). Clear it ("") to let the model auto-detect if interviews stop being
+    # English-only.
+    openai_realtime_language: str = "en"
     storage_root: str = "../storage"
     cors_origins: list[str] = ["http://localhost:3000"]
 
@@ -16,6 +30,53 @@ class Settings(BaseSettings):
     # comparison degrades gracefully to the factual table with no AI narrative.
     comparison_max_candidates: int = 10
     comparison_ai_timeout_seconds: float = 60.0
+
+    # --- Interview scoring algorithm v1 (services/interview_scorer.py) ----------------------
+    # The model extracts per-question evidence (knowledge, articulation, evidence tier, ASR
+    # suspicion); ALL the arithmetic below happens in code so the overall score is reproducible
+    # and auditable and the model never produces it (no leakage). EVERY threshold here is a
+    # STARTING value, not a validated one — tune them on interviews where a human's final call
+    # disagreed with the AI (see PROJECT_NOTES). Nothing here auto-rejects; it produces an
+    # advisory lean + flags for a human.
+    # FULL-confidence thresholds. An interviewer does NOT have to ask every AI-suggested question —
+    # 2-3 genuine technical questions is a complete interview — so these are deliberately low. Only
+    # TECHNICAL/role-relevant Q&A counts toward them; greetings, small talk, personal questions and
+    # setup chatter are filtered out in the knowledge pass (see interview_scorer.py) and never count.
+    interview_score_min_questions: int = 2        # 2+ real technical answers -> a normal, full score
+    interview_score_min_candidate_words: int = 100  # FULL-confidence threshold for candidate speech
+    # Hard floor BELOW the full-confidence thresholds above. Fewer scorable answers / candidate words
+    # than THESE and the interview is genuinely unscoreable -> "Not scored". BETWEEN the floor and the
+    # min_* thresholds the interview is still scored by the AI, but flagged `thin_interview` (low
+    # confidence, routed to human review) instead of hidden — a real-but-short interview (e.g. the
+    # candidate's laptop died after 1 answer) still gives HR a number to work from. Rule of thumb:
+    # empty transcript -> can't score; any real technical answer -> let the AI score it.
+    interview_score_floor_questions: int = 1
+    interview_score_floor_candidate_words: int = 30
+    interview_score_wa: float = 0.10              # articulation weight in the overall (one value, all roles)
+    interview_score_articulation_cap: int = 15    # most points weak articulation can pull the score down
+    interview_score_asr_suspect_weight: float = 0.5  # weight multiplier for ASR-garbled answers
+    # false-negative ("knows it, explains it badly")
+    interview_score_fn_gap: int = 20
+    interview_score_fn_knowledge_min: int = 60
+    interview_score_fn_articulation_max: int = 50
+    interview_score_fn_min_count: int = 2
+    # false-positive ("fluent but hollow")
+    interview_score_fp_gap: int = 20
+    interview_score_fp_generic_share: float = 0.5
+    # follow-up collapse (strongest false-positive signal): knowledge drop from initial to follow-up
+    interview_score_followup_collapse_drop: int = 25
+    # routing thresholds for the advisory lean
+    interview_score_advance_at: int = 70
+    interview_score_borderline_at: int = 50
+
+    # Crash resilience — finalize + score an interview even when the candidate never calls
+    # /complete (laptop died mid-interview). The watchdog sweeps sessions stuck in_progress.
+    interview_abandon_sweep_enabled: bool = True
+    interview_abandon_after_minutes: int = 10        # idle this long -> auto-finalize + score
+    interview_abandon_sweep_interval_seconds: int = 120
+    # Throttle for flushing the in-memory live transcript to the DB (per session), so the
+    # durable backup doesn't write on every transcribed word.
+    live_snapshot_min_persist_interval_seconds: float = 5.0
 
     # Signs the HR session cookie — rotating this logs everyone out. Required, with no
     # fallback: a guessable default here would let anyone forge a valid HR session cookie.

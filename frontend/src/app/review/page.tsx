@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { deleteJson, getJson } from "@/lib/api";
-import { getIntegrityScoreBand } from "@/lib/integrityLabel";
+import { getCheatingRiskBand } from "@/lib/integrityLabel";
 import { useDialog } from "@/components/Dialog";
 import type { InterviewSession } from "@/lib/types";
 
@@ -57,7 +57,7 @@ export default function ReviewQueuePage() {
     <div className="max-w-3xl mx-auto w-full px-6 py-8 space-y-6">
       <h1 className="text-xl font-semibold">Review queue</h1>
       <p className="text-sm text-zinc-500">
-        Sessions flagged by the integrity score. Nothing here has been auto-rejected — every
+        Sessions flagged by the cheating-risk score. Nothing here has been auto-rejected — every
         session needs a human decision.
       </p>
 
@@ -87,9 +87,9 @@ export default function ReviewQueuePage() {
             <span className="flex items-center gap-3 shrink-0">
               {s.integrity_score !== null ? (
                 <span
-                  className={`text-xs ${getIntegrityScoreBand(s.integrity_score).badgeClass}`}
+                  className={`text-xs ${getCheatingRiskBand(s.integrity_score).badgeClass}`}
                 >
-                  {getIntegrityScoreBand(s.integrity_score).label}
+                  {getCheatingRiskBand(s.integrity_score).label}
                 </span>
               ) : (
                 <span className="text-sm text-zinc-400">—</span>

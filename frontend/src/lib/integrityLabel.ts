@@ -1,23 +1,32 @@
-export interface IntegrityBand {
-  min: number;
+export interface CheatingRiskBand {
+  maxRisk: number; // inclusive upper bound of this band on the 0-100 risk scale
   label: string;
   badgeClass: string;
 }
 
-// integrity_score is 0-100 where 100 = clean, mirroring the fit-score convention already
-// used for resume screening — same "plain label + number, not a bare number" pattern.
-export const INTEGRITY_SCORE_BANDS: IntegrityBand[] = [
-  { min: 90, label: "No concerns", badgeClass: "badge-approved" },
-  { min: 75, label: "Minor concerns", badgeClass: "badge-approved" },
-  { min: 50, label: "Moderate concerns — review recommended", badgeClass: "badge-review" },
-  { min: 0, label: "Significant concerns — review required", badgeClass: "badge-declined" },
+// The backend stores integrity_score (0-100, where 100 = clean). Humans see it as CHEATING RISK —
+// risk = 100 - integrity_score — so the number reads the intuitive way (0 = clean session, 100 =
+// many/serious red flags) under a "Cheating Risk" label. These bands are the inverse of the old
+// integrity bands and still mirror the backend's needs_review threshold (integrity < 85 -> risk > 15).
+export const CHEATING_RISK_BANDS: CheatingRiskBand[] = [
+  { maxRisk: 10, label: "Low risk — no concerns", badgeClass: "badge-approved" },
+  { maxRisk: 25, label: "Minor risk", badgeClass: "badge-approved" },
+  { maxRisk: 50, label: "Moderate risk — review recommended", badgeClass: "badge-review" },
+  { maxRisk: 100, label: "High risk — review required", badgeClass: "badge-declined" },
 ];
 
-export function getIntegrityScoreBand(score: number): IntegrityBand {
-  return (
-    INTEGRITY_SCORE_BANDS.find((band) => score >= band.min) ??
-    INTEGRITY_SCORE_BANDS[INTEGRITY_SCORE_BANDS.length - 1]
-  );
+/** Convert the backend integrity_score (100 = clean) into a 0-100 cheating-risk number. */
+export function cheatingRiskFromIntegrity(integrityScore: number): number {
+  return Math.round(Math.max(0, Math.min(100, 100 - integrityScore)));
+}
+
+/** Band (label + badge) for a session's cheating risk, derived from its integrity_score. */
+export function getCheatingRiskBand(integrityScore: number): CheatingRiskBand & { risk: number } {
+  const risk = cheatingRiskFromIntegrity(integrityScore);
+  const band =
+    CHEATING_RISK_BANDS.find((b) => risk <= b.maxRisk) ??
+    CHEATING_RISK_BANDS[CHEATING_RISK_BANDS.length - 1];
+  return { ...band, risk };
 }
 
 export interface SeverityBand {
