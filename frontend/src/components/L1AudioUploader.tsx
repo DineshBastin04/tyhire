@@ -111,7 +111,7 @@ export default function L1AudioUploader({
         <input
           ref={fileInputRef}
           type="file"
-          accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.aac"
+          accept="audio/*,video/*,.mp3,.wav,.m4a,.webm,.ogg,.aac,.mp4,.m4v,.mov,.mkv"
           className="hidden"
           onChange={(e) => handleFileSelect(e.target.files)}
           disabled={uploading}
@@ -125,8 +125,10 @@ export default function L1AudioUploader({
               Upload HR Phone Screening Recording
             </p>
             <p className="text-xs text-zinc-500">
-              Upload initial HR phone screening audio (.mp3, .wav, .m4a, .webm). AI will automatically
-              transcribe, evaluate basic communication & background, and generate recommended focus areas for the L1 Technical Interview.
+              Upload the HR phone-screening recording — an audio file (.mp3, .wav, .m4a, .webm) or a
+              Teams / Zoom meeting recording (.mp4, .mov). AI will automatically transcribe, evaluate
+              basic communication & background, and generate recommended focus areas for the L1
+              Technical Interview.
             </p>
           </div>
           <button
@@ -141,7 +143,7 @@ export default function L1AudioUploader({
                 Transcribing & Analyzing Call…
               </>
             ) : (
-              "Select Audio File to Analyze"
+              "Select Recording to Analyze"
             )}
           </button>
         </div>

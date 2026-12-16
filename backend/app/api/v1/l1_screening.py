@@ -14,7 +14,7 @@ from app.models.l1_screening import L1PhoneScreening
 from app.models.user import User
 from app.schemas.l1_screening import L1PhoneScreeningOut
 from app.services import storage
-from app.services.l1_phone_screener import process_l1_audio_screening
+from app.services.l1_phone_screener import extract_audio_for_processing, process_l1_audio_screening
 
 router = APIRouter(tags=["l1_screening"], dependencies=[Depends(require_hr_auth)])
 
@@ -45,10 +45,14 @@ async def upload_l1_audio(
 
     abs_path = storage.absolute_path(relative_path)
 
+    # A Teams/Zoom meeting recording arrives as a (often large) video file — pull the audio out
+    # into a compact file for processing. Plain audio uploads pass straight through. The original
+    # upload is what we keep and play back; the extracted file is only a temporary working copy.
+    work_path, extracted_temp = extract_audio_for_processing(abs_path)
     try:
         # Run Whisper transcription, tone analysis & structured evaluation
         analysis = process_l1_audio_screening(
-            audio_path=abs_path,
+            audio_path=work_path,
             job=job,
             candidate_name=candidate.full_name or candidate.email or "Candidate",
         )
@@ -59,6 +63,13 @@ async def upload_l1_audio(
         except OSError:
             pass
         raise HTTPException(status_code=500, detail=f"Failed to analyze L1 phone screening: {exc}")
+    finally:
+        # Drop the extracted working copy (the original upload stays for playback).
+        if extracted_temp and work_path != abs_path and os.path.exists(work_path):
+            try:
+                os.remove(work_path)
+            except OSError:
+                pass
 
     screening = L1PhoneScreening(
         candidate_id=candidate.id,

@@ -396,6 +396,37 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-16 — L1 phone screener accepts Teams/Zoom video recordings (auto audio-extraction)
+- **What:** The HR phone-screening uploader now accepts meeting video recordings (.mp4/.mov/.mkv/
+  .m4v), not just audio. On upload, if the file carries a video stream it's run through ffmpeg to
+  strip the video and down-convert to a compact mono 16kHz MP3 before the existing pipeline
+  (duration probe → Whisper transcription → gpt-audio tone → LLM screening eval). Output scorecard
+  is unchanged — same scores, verdict, logistics, strengths/red-flags, and "next steps for the L1
+  technical interviewer".
+- **Why:** HR often completes the screening round over MS Teams and downloads the Teams recording
+  (an .mp4). Before this, the uploader was audio-only and a large video would either be blocked at
+  the picker or go down the audio-chunking path with the video stream still inside (wasteful,
+  fragile at keyframe boundaries). Extracting the audio first gives every step a small, clean file.
+- **How:** `extract_audio_for_processing()` + `_has_video_stream()` in `l1_phone_screener.py`
+  (ffprobe detects a video stream; ffmpeg `-vn -ac 1 -ar 16000 -b:a 64k` extracts audio). The
+  endpoint calls it before `process_l1_audio_screening`, passes the extracted path, and deletes the
+  temp working copy in a `finally`. The processing service itself is unchanged. ffmpeg/ffprobe were
+  already backend dependencies (used by tone analysis and transcription chunking).
+- **Design notes / limitations:** The original upload is still what's stored and played back (an
+  `<audio>` element plays the mp4's AAC audio track in modern browsers); the extracted file is only
+  a temporary working copy. The full (possibly large) video is kept as-is in encrypted storage —
+  storing the extracted audio instead to save disk is a possible later optimization. Very large
+  uploads are still read fully into memory in the endpoint (existing pattern) — fine for typical
+  screening calls; revisit if multi-hour recordings become common.
+- **Files:** `backend/app/services/l1_phone_screener.py` (`_has_video_stream`,
+  `extract_audio_for_processing`); `backend/app/api/v1/l1_screening.py` (extract before processing,
+  cleanup temp); `frontend/src/components/L1AudioUploader.tsx` (accept video types + updated copy /
+  button label).
+- **Verified:** Backend `py_compile` clean on both files; frontend `tsc --noEmit` exit 0, no `src/`
+  errors. Live run NOT exercised — Docker Desktop was down (dev server not running) and the feature
+  needs HR login + a candidate record. To confirm end-to-end: start the stack, open a candidate,
+  upload a Teams `.mp4`, and check the scorecard renders with transcript + next steps.
+
 ### 2026-12-14 — Live "answer performance" progress bar on the interviewer panel (v1: accuracy only)
 - **What:** Added an always-visible bar pinned at the top of the interviewer panel showing a
   running 0–100 "Live answer performance" score that rises/settles as the candidate answers.

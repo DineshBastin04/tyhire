@@ -139,12 +139,58 @@ def _ensure_wav_for_tone(audio_path: str) -> str:
         return audio_path
 
 
+def _has_video_stream(path: str) -> bool:
+    """True if the file carries a video stream — i.e. it's a meeting recording (a Teams or
+    Zoom .mp4, say) rather than a plain audio file."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v",
+             "-show_entries", "stream=codec_type", "-of", "json", path],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        streams = json.loads(res.stdout).get("streams", [])
+        return any(s.get("codec_type") == "video" for s in streams)
+    except Exception as exc:
+        logger.warning("ffprobe video-stream check failed on %s: %s", path, exc)
+        return False
+
+
+def extract_audio_for_processing(src_path: str) -> tuple[str, bool]:
+    """When the upload is a meeting recording (Teams/Zoom .mp4 etc.), strip the video and
+    down-convert to a compact mono 16kHz MP3 for the rest of the pipeline. A raw meeting video
+    is often hundreds of MB; left as-is it would be byte-chunked for Whisper with the video
+    track still inside — wasteful, and fragile at keyframe boundaries. Pulling the audio out
+    first hands every downstream step (duration probe, transcription chunking, tone analysis) a
+    small, clean file to work on.
+
+    Returns (path_to_use, is_temp). A plain audio upload is returned unchanged (is_temp False).
+    On any ffmpeg failure it falls back to the original path, so the upload still gets a
+    best-effort result rather than an error. The caller owns deleting the temp file when
+    is_temp is True."""
+    if not _has_video_stream(src_path):
+        return src_path, False
+    out_path = f"{os.path.splitext(src_path)[0]}_extracted.mp3"
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", src_path, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", out_path],
+            check=True,
+            capture_output=True,
+        )
+        return out_path, True
+    except Exception as exc:
+        logger.warning("Audio extraction from video %s failed: %s. Using the original file.", src_path, exc)
+        return src_path, False
+
+
 def process_l1_audio_screening(
     audio_path: str,
     job: Job | None = None,
     candidate_name: str = "Candidate",
 ) -> dict[str, Any]:
-    """Processes an HR-uploaded L1 phone screening audio file:
+    """Processes an HR-uploaded L1 phone screening recording (audio, or audio extracted from a
+    meeting video by the caller):
     1. Channel layout auto-detection (mono vs stereo).
     2. Whisper transcription with timestamped segments.
     3. gpt-audio vocal tone and confidence analysis.
