@@ -165,6 +165,7 @@ def compare_candidates(
                         overall_l1_score=l1.overall_l1_score,
                         technical_score=l1.technical_score,
                         communication_score=l1.communication_score,
+                        behavioral_score=l1.behavioral_score,
                         verdict=l1.verdict,
                         strengths=cmp._str_list(l1.strengths, cap=6),
                         red_flags=cmp._str_list(l1.red_flags, cap=6),

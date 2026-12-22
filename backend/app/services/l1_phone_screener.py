@@ -24,15 +24,34 @@ L1_EVAL_TOOL = {
             "properties": {
                 "technical_score": {
                     "type": "number",
-                    "description": "0-100 score on candidate's basic technical clarity and domain knowledge during the HR screening call.",
+                    "description": (
+                        "0-100 score on how well the candidate knows the PROJECTS THEY ACTUALLY WORKED ON "
+                        "and their own contribution: depth of understanding of what they built, the technical "
+                        "decisions and trade-offs they made, the tools/tech they used and why, and their grasp "
+                        "of how the pieces fit together. Reward specific, first-hand project detail; penalise "
+                        "vague, buzzword-only, or second-hand answers. This is project/technical depth, NOT "
+                        "general small-talk about the domain."
+                    ),
                 },
                 "communication_score": {
                     "type": "number",
                     "description": "0-100 score on candidate's verbal fluency, articulation, listening comprehension, and professional confidence.",
                 },
+                "behavioral_score": {
+                    "type": "number",
+                    "description": (
+                        "0-100 score on the candidate's BEHAVIOUR during the call, combining two things: "
+                        "(1) conduct & attitude — professional demeanor, engagement/enthusiasm, listening and "
+                        "respectfulness, and honesty/consistency in what they say; and (2) soft-skills & fit — "
+                        "collaboration/teamwork hints, adaptability, clarity of motivation for the move, and "
+                        "stability signals (e.g. frequent job-hopping, evasiveness about notice period or "
+                        "reasons for leaving). Higher = professional, engaged, consistent, and a stable, "
+                        "well-motivated fit."
+                    ),
+                },
                 "overall_l1_score": {
                     "type": "number",
-                    "description": "0-100 overall HR screening score.",
+                    "description": "0-100 holistic HR screening roll-up across the three dimensions (advisory; HR makes the decision).",
                 },
                 "verdict": {
                     "type": "string",
@@ -75,6 +94,7 @@ L1_EVAL_TOOL = {
             "required": [
                 "technical_score",
                 "communication_score",
+                "behavioral_score",
                 "overall_l1_score",
                 "verdict",
                 "call_summary",
@@ -89,12 +109,16 @@ L1_EVAL_TOOL = {
 
 SYSTEM_PROMPT = """You are an expert HR screening analyst evaluating an initial HR basic phone screening call for recruitment.
 Analyze the transcript of the call between the HR interviewer and the job candidate.
-Evaluate:
-1. Technical Competence (0-100): Core tech domain knowledge, clarity in explaining past projects, practical understanding.
-2. Verbal Communication & Fluency (0-100): Professional demeanor, spoken English/language fluency, concise articulation, tone, and listening ability.
-3. Logistics & Screening Facts: Notice period, salary expectations, current location, willingness to relocate, and career motivations.
-4. Strengths & Red Flags: Concrete observations (e.g. inconsistent tenure, strong passion, clear communication).
-5. Actionable Next Steps: A clear hiring decision (Recommend L1 Technical Interview / Hold / Decline / Senior Review) and specific drill-down areas for the L1 Technical Interviewer (the upcoming first technical round).
+
+Produce THREE independent 0-100 scores — these are the scores HR uses to make a decision, so score each one on its own merits (they can legitimately diverge, e.g. strong communication but shallow project knowledge):
+
+1. Communication (0-100): Verbal fluency, clear and concise articulation, listening comprehension, professional confidence and tone.
+2. Behaviour (0-100): A COMBINED read of (a) conduct & attitude — professionalism, engagement/enthusiasm, respectfulness, and honesty/consistency in what they say; and (b) soft-skills & fit — collaboration/teamwork hints, adaptability, clarity of motivation for the move, and stability signals (frequent job-hopping, evasiveness about notice period or reasons for leaving).
+3. Technical / Project Knowledge (0-100): How well they know the PROJECTS THEY ACTUALLY WORKED ON and their own contribution — what they built, the technical decisions and trade-offs they made, the tools used and why, and how the pieces fit together. Reward specific first-hand detail; penalise vague, buzzword-only, or second-hand answers.
+
+Also provide a holistic overall roll-up, the logistics/screening facts (notice period, salary expectations, current location, relocation, career motivations), concrete strengths & red flags, an executive summary, and a clear advisory recommendation (Recommend L1 Technical Interview / Hold / Decline / Senior Review) with specific drill-down areas for the L1 Technical Interviewer.
+
+All scores and the recommendation are advisory — a human makes the hiring decision.
 """
 
 
@@ -248,7 +272,7 @@ Screening Call Transcript:
 {full_transcript}
 \"\"\"
 
-Please evaluate the candidate's technical competence, verbal communication quality, logistics discussed, strengths, red flags, and provide an executive summary with concrete next steps."""
+Please score the candidate on the three independent dimensions — Communication, Behaviour (conduct/attitude + soft-skills/fit), and Technical/Project Knowledge (depth on the projects they actually worked on) — plus the holistic overall roll-up. Also extract the logistics discussed, list concrete strengths and red flags, and provide an executive summary with concrete next steps for the L1 Technical Interviewer."""
 
     try:
         eval_result = call_tool(
@@ -262,6 +286,7 @@ Please evaluate the candidate's technical competence, verbal communication quali
         eval_result = {
             "technical_score": 65.0,
             "communication_score": 70.0 if word_count > 50 else 50.0,
+            "behavioral_score": 70.0 if word_count > 50 else 55.0,
             "overall_l1_score": 68.0,
             "verdict": "recommend_l1" if word_count > 60 else "senior_review",
             "call_summary": f"Initial HR phone screening recorded for {candidate_name}. Candidate participated in discussion with {word_count} spoken words captured.",
@@ -287,6 +312,7 @@ Please evaluate the candidate's technical competence, verbal communication quali
         "transcript_segments": segments,
         "technical_score": eval_result.get("technical_score", 70.0),
         "communication_score": eval_result.get("communication_score", 70.0),
+        "behavioral_score": eval_result.get("behavioral_score", 70.0),
         "overall_l1_score": eval_result.get("overall_l1_score", 70.0),
         "verdict": verdict,
         "call_summary": eval_result.get("call_summary", ""),

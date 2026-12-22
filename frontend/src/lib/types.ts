@@ -284,6 +284,7 @@ export interface L1PhoneScreening {
   transcript_segments: TranscriptSegment[];
   technical_score: number | null;
   communication_score: number | null;
+  behavioral_score: number | null;
   overall_l1_score: number | null;
   verdict: "recommend_l1" | "recommend_l2" | "hold" | "decline" | "senior_review";
   call_summary: string | null;
@@ -344,6 +345,7 @@ export interface ComparisonL1 {
   overall_l1_score: number | null;
   technical_score: number | null;
   communication_score: number | null;
+  behavioral_score: number | null;
   verdict: string | null;
   strengths: string[];
   red_flags: string[];

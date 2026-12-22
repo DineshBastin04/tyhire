@@ -24,6 +24,13 @@ const nextConfig: NextConfig = {
     // 3+ real files easily exceed that (each takes ~10-12s: PDF extraction + an OpenAI call).
     // Raised well above the slowest realistic batch rather than removing the cap entirely.
     proxyTimeout: 300000,
+    // The proxy also buffers the request body in memory with a *default 10MB cap*, past which
+    // the body is truncated and the upstream request resets (ECONNRESET → bare 500). An HR
+    // phone-screening recording (a Teams/Zoom .mp4) is almost always bigger than that, so raise
+    // this to match the L1 recording size limit (see MAX_RECORDING_BYTES in the backend). Note:
+    // the body is buffered in the Next process's memory, so this is a dev/POC-scale ceiling, not
+    // a streaming upload — keep it in step with the backend + frontend size checks.
+    proxyClientMaxBodySize: "500mb",
   },
 };
 

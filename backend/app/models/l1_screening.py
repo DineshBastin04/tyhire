@@ -34,9 +34,12 @@ class L1PhoneScreening(Base):
     transcript = Column(Text, nullable=True)
     transcript_segments = Column(JSON, default=list)
 
-    # Split competency scores (0-100)
+    # Split competency scores (0-100) — the three HR decides on, plus a holistic roll-up.
+    # technical_score = depth on the projects the candidate actually worked on.
+    # behavioral_score = combined conduct/attitude + soft-skills/fit.
     technical_score = Column(Float, nullable=True)
     communication_score = Column(Float, nullable=True)
+    behavioral_score = Column(Float, nullable=True)
     overall_l1_score = Column(Float, nullable=True)
 
     # AI evaluation output
