@@ -396,6 +396,205 @@ docker compose up -d
 > `### YYYY-MM-DD — <title>` then what / why / files / verification.
 > Keep entries atomic; add one whenever code, schema, infra, config, or deployment changes.
 
+### 2026-12-22 — Fix: L1 file upload broke for any recording > 10 MB (Next proxy body cap)
+- **What / why:** Uploading an HR screening `.mp4` returned a bare **500 "Internal Server Error"**.
+  Root cause: the browser uploads through the **Next.js rewrite proxy** (`/api/v1/*` → backend),
+  and Next's proxy buffers the request body with a **default 10 MB cap** (`proxyClientMaxBodySize`,
+  unset in `next.config.ts`). Over 10 MB the body was truncated and the upstream request reset
+  (`ECONNRESET` → the proxy's generic 500). Since a real Teams/Zoom recording is almost always
+  > 10 MB, **file upload was effectively broken for real recordings.** (The backend never saw the
+  request — confirmed in logs.)
+- **How:** one shared **500 MB** limit across the three layers:
+  - `frontend/next.config.ts` — `experimental.proxyClientMaxBodySize: "500mb"` (matches the link
+    path's cap). Comment notes the body is buffered in the Next process's memory → dev/POC-scale.
+  - `frontend/src/components/L1AudioUploader.tsx` — `MAX_RECORDING_MB = 500`; `handleFileSelect`
+    rejects oversized files up front with a clear MB message; uploader copy now says "up to 500 MB".
+  - `backend/app/api/v1/l1_screening.py` — reuse `MAX_BYTES` (as `MAX_RECORDING_BYTES`) from
+    `l1_recording_fetch`; the file endpoint returns **413** with a friendly message when `file.size`
+    (or the read length) exceeds it. Real boundary, since direct API calls bypass the proxy + UI.
+- **Verified:** Restarted frontend (config reload — log shows `· proxyClientMaxBodySize: "500mb"`) +
+  backend. Built a 14 MB WAV, uploaded it **through the frontend proxy** (`localhost:3000`, the exact
+  path that failed) → **HTTP 200**, full pipeline ran (OpenAI transcription + eval), scores returned
+  (comm 85 / behav 80 / tech 40 / overall 68). Monitored logs show the backend POST → 200 with no
+  ECONNRESET. Test candidate + screening + audio + the 14 MB file deleted afterward.
+- **Note:** The link path's 500 MB cap is unchanged; both paths now share the 500 MB limit. For
+  production, a true streaming/multipart-to-backend upload would avoid buffering large bodies in the
+  Next process — out of scope for the POC.
+- **Files:** `frontend/next.config.ts`, `frontend/src/components/L1AudioUploader.tsx`,
+  `backend/app/api/v1/l1_screening.py`, `PROJECT_NOTES.md`.
+
+### 2026-12-22 — L1 phone screening: fetch a recording from a link (Path A, paste-a-URL)
+- **What / why:** HR wanted to paste a meeting-recording link (Teams recording stored in
+  OneDrive/SharePoint, or a direct `.mp4` URL) instead of downloading the file first. Added a
+  server-side fetch that downloads the link and runs the **same** L1 pipeline as a file upload.
+  **Known limit (by design):** this does not authenticate, so a link restricted to "people in your
+  organization" returns Microsoft's sign-in HTML, not the video — we detect that and show a clear
+  message. Reading org-locked recordings needs a Microsoft Graph integration (Path B, not built —
+  needs the tenant's Azure admin consent).
+- **How:**
+  - `backend/app/services/l1_recording_fetch.py` (NEW) — `fetch_recording(url)`:
+    scheme allow-list (http/https), **SSRF guard** (host + every redirect hop must not resolve to
+    private/loopback/link-local/reserved/multicast), OneDrive/SharePoint/Teams → `download=1`
+    transform, manual redirect follow (cap 6), streamed download with a **500 MB cap**, and
+    **HTML/login-page detection** (content-type or body sniff) → friendly `RecordingFetchError`.
+  - `backend/app/api/v1/l1_screening.py` — factored the upload body into a shared
+    `_run_l1_screening(...)` helper; added `POST /candidates/{id}/l1-audio-url` (sync, threadpooled)
+    that calls `fetch_recording` then the shared helper; `RecordingFetchError` → HTTP 400.
+  - `backend/app/schemas/l1_screening.py` — `L1AudioUrlIn` (non-blank url validator).
+  - `backend/requirements.txt` — declared `httpx` (already present transitively via openai; no
+    rebuild needed to run).
+  - `frontend/src/components/L1AudioUploader.tsx` — added a "…or paste a recording link" input +
+    "Fetch & Analyze" button (uses `postJson`), with a note that the link must open without a
+    company sign-in; backend error messages surface in the existing error area.
+- **Verified:** Backend restarted → `/openapi.json` shows `/candidates/{id}/l1-audio-url`.
+  Error-handling battery (throwaway Demo candidate, deleted after):
+  blank→422 "Please paste a recording link"; `ftp://`→"Only http(s)…"; `127.0.0.1` & `169.254.169.254`
+  →"private or internal address…"; `example.com` (HTML)→the Microsoft-login message; unknown host
+  →"Couldn't find the link's host…". Happy path: fetched a public `.ogg`, transcribed
+  ("This is an example sound file…"), scored, and persisted a screening — same shape as a file
+  upload. Test row + its stored audio deleted afterward.
+- **Files:** the 5 above + `PROJECT_NOTES.md`.
+
+### 2026-12-18 — L1 phone screening: three decision scores (Communication · Behavior · Technical/Project)
+- **What / why:** HR's lead wants the HR phone-screening upload (audio or Teams/Zoom video) to give
+  **three independent 0–100 scores HR decides on**: Communication, **Behavior** (NEW), and
+  Technical/Project Knowledge. Added a `behavioral_score` dimension (combined conduct/attitude +
+  soft-skills/fit) and sharpened the technical rubric to *depth on the projects the candidate
+  actually worked on*. The uploader panel now shows the three scores as equal signals + the advisory
+  verdict; the single numeric overall tile was removed from that panel (overall_l1_score still
+  computed/stored, still used by the compare view).
+- **How:**
+  - `backend/app/services/l1_phone_screener.py` — added `behavioral_score` to the eval tool +
+    `required`, rewrote `technical_score` description (project depth), rewrote `SYSTEM_PROMPT` to
+    enumerate the three dimensions, updated the fallback + return dicts.
+  - `backend/app/models/l1_screening.py` (+`behavioral_score` column),
+    `backend/app/schemas/l1_screening.py`, `backend/app/api/v1/l1_screening.py` (maps it through).
+  - `backend/app/main.py` — ad-hoc startup migration (PG `ADD COLUMN IF NOT EXISTS` + SQLite fallback
+    entry). No DB reset needed; pre-existing screenings show `behavioral_score` = NULL ("—").
+  - `frontend/src/lib/types.ts` (+`behavioral_score`), `frontend/src/components/L1AudioUploader.tsx`
+    (three equal tiles w/ sub-labels + advisory caption; dropped overall tile; refreshed copy).
+- **Verified:** Restarted backend (column added — confirmed via `\d l1_phone_screenings`; `/docs`
+  `L1PhoneScreeningOut` includes `behavioral_score`). End-to-end: synthesized a mock screening WAV
+  (Windows SAPI), POSTed to `/candidates/{id}/l1-audio` → got three **distinct** scores
+  (Communication 85, Behavior 80, Technical/Project 40 — low because the candidate described
+  front-end/React work for an **AI Developer** role, showing the dimensions score independently).
+  Restarted **frontend** (Windows/Docker hot-reload gotcha — component edits don't live-reload) and
+  visually confirmed the three tiles render. Test screening row + its audio file were deleted
+  afterward (no leftover data on the real candidate).
+- **Files:** the 6 code files above + `PROJECT_NOTES.md`.
+- **Docs (same day):** Updated `docs/TyHire_User_Manual.md` §6 (Phone screening) to describe the
+  three scores + definitions and added `docs/figures/fig_l1_scores.png` (cropped from a live
+  capture, no candidate PII — summary cut off above the name). `docs/TyHire_User_Manual.pdf`
+  regenerated → **27 pages** (was 26).
+- **Compare page (same day):** Surfaced the **Behavior** score on the candidate-comparison view.
+  The "L1 phone screen" row now shows verdict · overall plus three chips —
+  **Comm · Behavior · Tech/Project** (purple/amber/blue) — for each candidate, matching the
+  uploader panel. Added `behavioral_score` to `backend/app/schemas/comparison.py` (`ComparisonL1`),
+  `backend/app/api/v1/comparison.py` (maps `l1.behavioral_score` through), `frontend/src/lib/types.ts`
+  (`ComparisonL1`), and `frontend/src/app/jobs/[jobId]/compare/page.tsx` (the three chips). Verified:
+  backend restart → `/openapi.json` `ComparisonL1` includes `behavioral_score`; inserted two
+  throwaway candidates + L1 rows in the dev DB, confirmed the compare endpoint returns
+  `behavioral_score` (Alice 82 / Bob 55) and the page renders the chips, then deleted the test rows
+  (back to 1 real candidate, 0 L1 rows). Documented it in `docs/TyHire_User_Manual.md` §6 — added a
+  "Comparing candidates" note + `docs/figures/fig_l1_compare.png` (a clean compare-table capture using
+  throwaway *Demo* candidates, deleted after). `docs/TyHire_User_Manual.pdf` regenerated → **28 pages**
+  (was 27); compare note on p.14, figure on p.15.
+- **Humanized verdict labels (2026-12-21):** The compare page's "L1 phone screen" row previously
+  showed the raw verdict code (`recommend_l1`, `hold`). Added an `L1_VERDICT_LABELS` map +
+  `l1VerdictLabel()` helper in `frontend/src/app/jobs/[jobId]/compare/page.tsx` (kept in step with
+  `L1AudioUploader`'s `VERDICT_STYLES`) so the row now reads **Recommend L1 Technical · 83/100** /
+  **On Hold · 64/100**, etc. The number after the verdict is `overall_l1_score`. Verified live after
+  a frontend restart (throwaway Demo candidates, deleted after).
+- **What:** Added 4 real screenshots of the interviewer "Command Center" to
+  `docs/TyHire_User_Manual.md` §9 (Conducting an interview) and §10 (Reading the scorecard),
+  which previously described the panel in text only: the pre-join screen, the AI-suggested
+  question bank, a live answer in progress (performance bar at 95/100, concept chips ticked
+  green, AI follow-ups), and the consolidated evaluation scorecard (the 4 headline tiles +
+  per-question breakdown). New files: `docs/figures/fig_interviewer_prejoin.png`,
+  `fig_interviewer_questions.png`, `fig_interviewer_live.png`, `fig_interviewer_scorecard.png`.
+- **How captured:** Scheduled a throwaway session for fixture candidate **"Priya Demo"** /
+  "Senior React Developer", opened the interviewer link, joined the Command Center in the
+  in-app browser (camera/mic blocked in the pane — Join still works), drove a live answer via
+  the "Post Candidate" test-utterance box to populate scoring, rated it Strong Pass, set the
+  live decision to Proceed, then ended the call to render the scorecard. All content is the
+  fixture + AI output, so **no PII blurring needed**. (Leaves one more harmless local test
+  interview session in the dev DB.)
+- **Result:** `docs/TyHire_User_Manual.pdf` regenerated → **26 pages** (was 23). Renderer:
+  `scratchpad/md2pdf.py`. Pages 16–19 visually verified.
+- **Files:** `docs/TyHire_User_Manual.md`, `docs/TyHire_User_Manual.pdf`,
+  `docs/figures/fig_interviewer_*.png`. No app code touched.
+
+### 2026-12-17 — Docs: illustrated User Manual + Technical Handoff with real app screenshots
+- **Update (same day):** Both documents now embed **real screenshots of the running app**
+  (14 in the manual, 2 in the handoff), captured via the in-app browser against the live
+  Docker stack signed in as the seeded dev admin. Screens: login, dashboard, jobs list, job
+  form (paste-a-JD + 2-field skills), the populated eligibility preview, candidate board,
+  fit breakdown, the L1 uploader (showing Teams/Zoom video support), the generated interview
+  links, review queue, review detail, flagged moments, HR users, email settings, and the
+  backend Swagger `/docs`. Real candidate PII (names, email, phone) and sender email
+  addresses are **blurred** before embedding (`docs/figures/*.png`). The candidate video
+  frame on the review page was deliberately not used. A small Markdown→PDF renderer embeds
+  the figures with borders + captions.
+
+### 2026-12-17 — Docs: full HR User Manual + engineering Technical Handoff (Markdown + PDF)
+- **What:** Added two standalone handover documents under `docs/`: a **User Manual** for
+  non-technical HR/recruiters/interviewers (sign-in, dashboard, job creation incl. the
+  current 2-field skills + paste-a-JD + eligibility preview, resume screening, candidate
+  review, L1 phone screening incl. Teams/Zoom video upload, campus bulk, scheduling,
+  conducting an interview incl. the live answer-performance bar, reading the scorecard incl.
+  Cheating Risk, the review queue, what the scores mean, settings, and an FAQ), and a
+  **Technical Handoff** for engineers continuing the work (architecture/stack, run-locally +
+  gotchas, auth model, data model, services map, frontend structure, config, a recent-work
+  summary, known issues/risks, testing discipline, git/branching, suggested next steps, and
+  conventions). Each is authored as Markdown and rendered to a polished A4 PDF.
+- **Why:** The user asked for a proper non-technical user manual PDF plus a developer handoff
+  document. The pre-existing `docs/hr-guide.md` was partly stale (still described the old
+  4-field skills section); these new docs reflect the current feature set.
+- **How:** Content written to `docs/TyHire_User_Manual.md` and
+  `docs/TyHire_Technical_Handoff.md`; a small controlled Markdown→PDF renderer (reportlab,
+  host Python) converts them to `docs/TyHire_User_Manual.pdf` (17pp) and
+  `docs/TyHire_Technical_Handoff.pdf` (12pp) — cover page, banded tables, blockquote callout
+  cards, inline bold/italic/code, fenced code blocks, page-number footer. The Technical
+  Handoff explicitly defers to this PROJECT_NOTES.md as the living source of truth.
+- **Files:** `docs/TyHire_User_Manual.md`, `docs/TyHire_User_Manual.pdf`,
+  `docs/TyHire_Technical_Handoff.md`, `docs/TyHire_Technical_Handoff.pdf`. No app code
+  changed. (The PDF generator script lives in the session scratchpad, not the repo.)
+- **Verified:** Both PDFs regenerated clean — sensible page counts, tables/callouts/code
+  render, no stray Markdown markup leaked (bold/italic converted; `*` only remains inside
+  intended code identifiers like `GOOGLE_*`), visual spot-check of the cover and a
+  tables+callout content page.
+
+### 2026-12-16 — L1 phone screener accepts Teams/Zoom video recordings (auto audio-extraction)
+- **What:** The HR phone-screening uploader now accepts meeting video recordings (.mp4/.mov/.mkv/
+  .m4v), not just audio. On upload, if the file carries a video stream it's run through ffmpeg to
+  strip the video and down-convert to a compact mono 16kHz MP3 before the existing pipeline
+  (duration probe → Whisper transcription → gpt-audio tone → LLM screening eval). Output scorecard
+  is unchanged — same scores, verdict, logistics, strengths/red-flags, and "next steps for the L1
+  technical interviewer".
+- **Why:** HR often completes the screening round over MS Teams and downloads the Teams recording
+  (an .mp4). Before this, the uploader was audio-only and a large video would either be blocked at
+  the picker or go down the audio-chunking path with the video stream still inside (wasteful,
+  fragile at keyframe boundaries). Extracting the audio first gives every step a small, clean file.
+- **How:** `extract_audio_for_processing()` + `_has_video_stream()` in `l1_phone_screener.py`
+  (ffprobe detects a video stream; ffmpeg `-vn -ac 1 -ar 16000 -b:a 64k` extracts audio). The
+  endpoint calls it before `process_l1_audio_screening`, passes the extracted path, and deletes the
+  temp working copy in a `finally`. The processing service itself is unchanged. ffmpeg/ffprobe were
+  already backend dependencies (used by tone analysis and transcription chunking).
+- **Design notes / limitations:** The original upload is still what's stored and played back (an
+  `<audio>` element plays the mp4's AAC audio track in modern browsers); the extracted file is only
+  a temporary working copy. The full (possibly large) video is kept as-is in encrypted storage —
+  storing the extracted audio instead to save disk is a possible later optimization. Very large
+  uploads are still read fully into memory in the endpoint (existing pattern) — fine for typical
+  screening calls; revisit if multi-hour recordings become common.
+- **Files:** `backend/app/services/l1_phone_screener.py` (`_has_video_stream`,
+  `extract_audio_for_processing`); `backend/app/api/v1/l1_screening.py` (extract before processing,
+  cleanup temp); `frontend/src/components/L1AudioUploader.tsx` (accept video types + updated copy /
+  button label).
+- **Verified:** Backend `py_compile` clean on both files; frontend `tsc --noEmit` exit 0, no `src/`
+  errors. Live run NOT exercised — Docker Desktop was down (dev server not running) and the feature
+  needs HR login + a candidate record. To confirm end-to-end: start the stack, open a candidate,
+  upload a Teams `.mp4`, and check the scorecard renders with transcript + next steps.
+
 ### 2026-12-14 — Live "answer performance" progress bar on the interviewer panel (v1: accuracy only)
 - **What:** Added an always-visible bar pinned at the top of the interviewer panel showing a
   running 0–100 "Live answer performance" score that rises/settles as the candidate answers.

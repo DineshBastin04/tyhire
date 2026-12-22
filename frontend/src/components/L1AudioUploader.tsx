@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState, useEffect } from "react";
-import { BASE_URL, postForm, getJson } from "@/lib/api";
+import { BASE_URL, postForm, postJson, getJson } from "@/lib/api";
 import type { L1PhoneScreening } from "@/lib/types";
 
 interface L1AudioUploaderProps {
@@ -9,6 +9,10 @@ interface L1AudioUploaderProps {
   candidateName: string;
   onScreeningComplete?: (screening: L1PhoneScreening) => void;
 }
+
+// Max recording size for both the file upload and the link fetch. Keep in step with the backend
+// (MAX_RECORDING_BYTES) and next.config.ts (proxyClientMaxBodySize), or large uploads fail mid-flight.
+const MAX_RECORDING_MB = 500;
 
 const VERDICT_STYLES: Record<string, { label: string; bg: string; text: string; border: string }> = {
   recommend_l1: {
@@ -53,6 +57,7 @@ export default function L1AudioUploader({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeScreening, setActiveScreening] = useState<L1PhoneScreening | null>(null);
+  const [recordingUrl, setRecordingUrl] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
 
@@ -71,6 +76,17 @@ export default function L1AudioUploader({
   async function handleFileSelect(files: FileList | null) {
     if (!files || files.length === 0) return;
     const file = files[0];
+
+    // Reject oversized files up front (instant feedback) — must match the backend limit and the
+    // Next proxy's proxyClientMaxBodySize, else a large upload fails mid-flight with a 500.
+    if (file.size > MAX_RECORDING_MB * 1024 * 1024) {
+      setError(
+        `That file is ${Math.round(file.size / (1024 * 1024))} MB — the limit is ${MAX_RECORDING_MB} MB. ` +
+          "Trim or compress the recording, or paste a share link instead."
+      );
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
 
     const form = new FormData();
     form.append("file", file);
@@ -97,6 +113,32 @@ export default function L1AudioUploader({
     }
   }
 
+  async function handleUrlFetch() {
+    const url = recordingUrl.trim();
+    if (!url) return;
+
+    setUploading(true);
+    setError(null);
+    try {
+      const result = await postJson<L1PhoneScreening>(
+        `/candidates/${candidateId}/l1-audio-url`,
+        { url }
+      );
+      setScreenings((prev) => [result, ...prev]);
+      setActiveScreening(result);
+      if (onScreeningComplete) {
+        onScreeningComplete(result);
+      }
+      setRecordingUrl("");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to fetch and analyze the recording link."
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
   function handleSeek(seconds: number) {
     if (audioRef.current) {
       audioRef.current.currentTime = seconds;
@@ -111,7 +153,7 @@ export default function L1AudioUploader({
         <input
           ref={fileInputRef}
           type="file"
-          accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.aac"
+          accept="audio/*,video/*,.mp3,.wav,.m4a,.webm,.ogg,.aac,.mp4,.m4v,.mov,.mkv"
           className="hidden"
           onChange={(e) => handleFileSelect(e.target.files)}
           disabled={uploading}
@@ -125,8 +167,11 @@ export default function L1AudioUploader({
               Upload HR Phone Screening Recording
             </p>
             <p className="text-xs text-zinc-500">
-              Upload initial HR phone screening audio (.mp3, .wav, .m4a, .webm). AI will automatically
-              transcribe, evaluate basic communication & background, and generate recommended focus areas for the L1 Technical Interview.
+              Upload the HR phone-screening recording — an audio file (.mp3, .wav, .m4a, .webm) or a
+              Teams / Zoom meeting recording (.mp4, .mov), up to {MAX_RECORDING_MB} MB. AI will
+              automatically transcribe and give three advisory scores — communication, behavior, and
+              technical / project knowledge — plus recommended focus areas for the L1 Technical
+              Interview.
             </p>
           </div>
           <button
@@ -141,9 +186,45 @@ export default function L1AudioUploader({
                 Transcribing & Analyzing Call…
               </>
             ) : (
-              "Select Audio File to Analyze"
+              "Select Recording to Analyze"
             )}
           </button>
+
+          {/* Or paste a recording link (Teams/OneDrive/SharePoint share link, or a direct URL) */}
+          <div className="pt-3 mt-1 border-t border-zinc-200/70">
+            <p className="text-[11px] text-zinc-500 mb-1.5">
+              …or paste a recording link — a Teams / OneDrive / SharePoint share link, or a direct
+              .mp4 URL
+            </p>
+            <div className="flex gap-1.5 max-w-md mx-auto">
+              <input
+                type="url"
+                value={recordingUrl}
+                onChange={(e) => setRecordingUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleUrlFetch();
+                  }
+                }}
+                placeholder="https://…"
+                disabled={uploading}
+                className="flex-1 text-xs border border-zinc-300 rounded px-2 py-1.5 bg-white text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:ring-1 focus:ring-blue-400 disabled:opacity-60"
+              />
+              <button
+                type="button"
+                onClick={handleUrlFetch}
+                disabled={uploading || !recordingUrl.trim()}
+                className="btn-outline text-xs px-3 py-1.5 shrink-0 disabled:opacity-50"
+              >
+                {uploading ? "Working…" : "Fetch & Analyze"}
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-400 mt-1">
+              The link must open the recording without a company sign-in. If it asks for a login,
+              download the file and upload it instead.
+            </p>
+          </div>
         </div>
       </div>
 
@@ -216,32 +297,49 @@ export default function L1AudioUploader({
             )}
           </div>
 
-          {/* Scores Breakdown */}
-          <div className="grid grid-cols-3 gap-3">
-            <div className="border border-zinc-200 bg-zinc-50/70 rounded-md p-2.5 text-center">
-              <p className="text-[11px] text-zinc-500 font-medium">HR Screening Fit</p>
-              <p className="text-xl font-bold text-zinc-900 mt-0.5">
-                {activeScreening.overall_l1_score !== null
-                  ? `${activeScreening.overall_l1_score.toFixed(0)}/100`
-                  : "—"}
-              </p>
+          {/* Three decision scores — Communication, Behavior, Technical/Project Knowledge.
+              Shown as equal, independent signals; HR makes the call. The single overall
+              number is intentionally not shown here. */}
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="border border-purple-200 bg-purple-50/40 rounded-md p-2.5 text-center">
+                <p className="text-[11px] text-purple-700 font-semibold">Communication</p>
+                <p className="text-xl font-bold text-purple-950 mt-0.5">
+                  {activeScreening.communication_score !== null
+                    ? `${activeScreening.communication_score.toFixed(0)}/100`
+                    : "—"}
+                </p>
+                <p className="text-[9px] text-zinc-400 leading-tight mt-0.5">
+                  Fluency, clarity &amp; listening
+                </p>
+              </div>
+              <div className="border border-amber-200 bg-amber-50/40 rounded-md p-2.5 text-center">
+                <p className="text-[11px] text-amber-700 font-semibold">Behavior</p>
+                <p className="text-xl font-bold text-amber-950 mt-0.5">
+                  {activeScreening.behavioral_score !== null
+                    ? `${activeScreening.behavioral_score.toFixed(0)}/100`
+                    : "—"}
+                </p>
+                <p className="text-[9px] text-zinc-400 leading-tight mt-0.5">
+                  Conduct, attitude &amp; fit
+                </p>
+              </div>
+              <div className="border border-blue-200 bg-blue-50/40 rounded-md p-2.5 text-center">
+                <p className="text-[11px] text-blue-700 font-semibold">Technical / Project</p>
+                <p className="text-xl font-bold text-blue-950 mt-0.5">
+                  {activeScreening.technical_score !== null
+                    ? `${activeScreening.technical_score.toFixed(0)}/100`
+                    : "—"}
+                </p>
+                <p className="text-[9px] text-zinc-400 leading-tight mt-0.5">
+                  Depth on projects they built
+                </p>
+              </div>
             </div>
-            <div className="border border-blue-200 bg-blue-50/40 rounded-md p-2.5 text-center">
-              <p className="text-[11px] text-blue-700 font-medium">Technical Clarity</p>
-              <p className="text-xl font-bold text-blue-950 mt-0.5">
-                {activeScreening.technical_score !== null
-                  ? `${activeScreening.technical_score.toFixed(0)}/100`
-                  : "—"}
-              </p>
-            </div>
-            <div className="border border-purple-200 bg-purple-50/40 rounded-md p-2.5 text-center">
-              <p className="text-[11px] text-purple-700 font-medium">Verbal Fluency</p>
-              <p className="text-xl font-bold text-purple-950 mt-0.5">
-                {activeScreening.communication_score !== null
-                  ? `${activeScreening.communication_score.toFixed(0)}/100`
-                  : "—"}
-              </p>
-            </div>
+            <p className="text-[10px] text-zinc-400 text-center">
+              Three independent scores to help you decide — advisory only. TyHire never
+              auto-passes or rejects anyone.
+            </p>
           </div>
 
           {/* Acoustic Vocal Tone Badge if available */}

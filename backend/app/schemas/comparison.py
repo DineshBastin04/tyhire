@@ -35,6 +35,7 @@ class ComparisonL1(BaseModel):
     overall_l1_score: Optional[float]
     technical_score: Optional[float]
     communication_score: Optional[float]
+    behavioral_score: Optional[float]
     verdict: Optional[str]
     strengths: list[str]
     red_flags: list[str]

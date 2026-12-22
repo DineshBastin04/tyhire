@@ -1,7 +1,25 @@
 import uuid
 from datetime import datetime
 from typing import Optional, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+
+class L1AudioUrlIn(BaseModel):
+    """A link to a meeting recording to fetch and screen (instead of uploading the file).
+
+    Accepts a direct media URL or a OneDrive/SharePoint/Teams share link. The server
+    downloads it and runs the same pipeline as a file upload — see services.l1_recording_fetch.
+    """
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("Please paste a recording link.")
+        return v
 
 
 class L1PhoneScreeningOut(BaseModel):
@@ -15,6 +33,7 @@ class L1PhoneScreeningOut(BaseModel):
     transcript_segments: list[dict[str, Any]]
     technical_score: Optional[float]
     communication_score: Optional[float]
+    behavioral_score: Optional[float]
     overall_l1_score: Optional[float]
     verdict: str
     call_summary: Optional[str]

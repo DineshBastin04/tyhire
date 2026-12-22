@@ -92,6 +92,10 @@ def on_startup():
             conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS profession_fit JSONB;"))
             conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS campus_metadata JSONB;"))
             conn.execute(text("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS experience_analysis JSONB;"))
+
+            # L1 phone screening: Behaviour score (conduct/attitude + soft-skills/fit) added
+            # alongside the existing technical (project depth) and communication scores.
+            conn.execute(text("ALTER TABLE l1_phone_screenings ADD COLUMN IF NOT EXISTS behavioral_score FLOAT;"))
     except Exception as exc:
         logger.debug("PostgreSQL startup migration notice: %s", exc)
 
@@ -119,6 +123,7 @@ def on_startup():
         ("candidates", "profession_fit", "JSON"),
         ("candidates", "campus_metadata", "JSON"),
         ("candidates", "experience_analysis", "JSON"),
+        ("l1_phone_screenings", "behavioral_score", "FLOAT"),
     ]
     for table, col, col_type in sqlite_cols:
         try:

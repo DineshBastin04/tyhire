@@ -10,6 +10,17 @@ import type {
   ComparisonTableRow,
 } from "@/lib/types";
 
+// Friendly labels for the raw L1 verdict codes — kept in step with L1AudioUploader's VERDICT_STYLES.
+const L1_VERDICT_LABELS: Record<string, string> = {
+  recommend_l1: "Recommend L1 Technical",
+  recommend_l2: "Recommend L1 Technical",
+  hold: "On Hold",
+  decline: "Decline Candidate",
+  senior_review: "Needs Senior HR Review",
+};
+const l1VerdictLabel = (v: string | null | undefined) =>
+  v ? L1_VERDICT_LABELS[v] ?? v : "—";
+
 export default function ComparePage() {
   // useSearchParams needs a Suspense boundary during prerender in the App Router.
   return (
@@ -323,10 +334,23 @@ function ComparisonTable({ rows }: { rows: ComparisonTableRow[] }) {
       label: "L1 phone screen",
       render: (r) =>
         r.l1 ? (
-          <span>
-            {r.l1.verdict ?? "—"}
-            {r.l1.overall_l1_score != null && ` · ${fmt(r.l1.overall_l1_score)}/100`}
-          </span>
+          <div className="space-y-1.5">
+            <div className="text-zinc-700">
+              {l1VerdictLabel(r.l1.verdict)}
+              {r.l1.overall_l1_score != null && ` · ${fmt(r.l1.overall_l1_score)}/100`}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              <span className="text-[11px] bg-purple-50 text-purple-800 border border-purple-200 px-1.5 py-0.5 rounded font-medium">
+                Comm {fmt(r.l1.communication_score)}
+              </span>
+              <span className="text-[11px] bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded font-medium">
+                Behavior {fmt(r.l1.behavioral_score)}
+              </span>
+              <span className="text-[11px] bg-blue-50 text-blue-800 border border-blue-200 px-1.5 py-0.5 rounded font-medium">
+                Tech/Project {fmt(r.l1.technical_score)}
+              </span>
+            </div>
+          </div>
         ) : (
           <span className="text-zinc-400">Not available</span>
         ),
